@@ -1,6 +1,6 @@
 //! Drawing: `draw(frame, state, theme)` turns a [`State`] into cells. No input, no queries.
 
-use dredge_render::{bar_cells, Caps, Glyphs, Ink, Segment, Shade};
+use dredge_render::{dot_bar, Caps, Ink, Segment, Shade};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -521,15 +521,13 @@ fn overview(buf: &mut Buffer, s: &State, body: Rect, theme: Theme) {
         put(buf, area, row, Line::raw(line.0.clone()));
         row += 1;
     } else {
-        for cells in bar_cells(&segs, w, focus, Glyphs::HalfBlock) {
+        // Fine braille dots on the terminal's own background (the Paper board's bar); a taller
+        // bar when there is height to spare.
+        let rows = if h >= 30 { 3 } else { 2 };
+        for cells in dot_bar(&segs, w, rows, focus) {
             let spans: Vec<Span> = cells
                 .iter()
-                .map(|c| {
-                    Span::styled(
-                        c.ch.to_string(),
-                        Style::new().fg(theme.color(c.fg)).bg(theme.color(c.bg)),
-                    )
-                })
+                .map(|c| Span::styled(c.ch.to_string(), Style::new().fg(theme.ink(c.ink))))
                 .collect();
             put(buf, area, row, Line::from(spans));
             row += 1;
@@ -1612,27 +1610,31 @@ mod tests {
         ] {
             assert!(t.contains(want), "missing {want:?} in:\n{t}");
         }
-        // The dithered half-block bar, in the ink colors, inside a two-column margin.
+        // The braille dot bar, in the ink colors on the terminal's background, inside a
+        // two-column margin.
+        let braille = |c: &ratatui::buffer::Cell| {
+            c.symbol()
+                .chars()
+                .all(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
+        };
         let bar = b[(2, 4)].clone();
-        assert_eq!(bar.symbol(), "\u{2580}");
-        assert!(matches!(bar.fg, Color::Rgb(..)) && matches!(bar.bg, Color::Rgb(..)));
-        assert_eq!(b[(77, 5)].symbol(), "\u{2580}");
+        assert!(braille(&bar), "{:?}", bar.symbol());
+        assert!(matches!(bar.fg, Color::Rgb(..)) && bar.bg == Color::Reset);
+        assert!(braille(&b[(77, 5)]));
         assert_eq!(b[(78, 5)].symbol(), " ");
     }
 
     #[test]
-    fn tui_bar_cells_match_what_dredge_bar_paints() {
+    fn tui_bar_is_the_dot_bar() {
         let s = loaded((80, 24));
         let b = render(&s, Theme::TrueColor);
-        let o = overview();
-        let segs = segments(&o);
-        let rows = bar_cells(&segs, 76, Some(0), Glyphs::HalfBlock);
+        let segs = segments(&overview());
+        let rows = dot_bar(&segs, 76, 2, Some(0));
         for (y, row) in rows.iter().enumerate() {
             for (x, c) in row.iter().enumerate() {
                 let cell = &b[(2 + x as u16, 4 + y as u16)];
                 assert_eq!(cell.symbol(), c.ch.to_string());
-                assert_eq!(cell.fg, Theme::TrueColor.color(c.fg));
-                assert_eq!(cell.bg, Theme::TrueColor.color(c.bg));
+                assert_eq!(cell.fg, Theme::TrueColor.ink(c.ink));
             }
         }
     }

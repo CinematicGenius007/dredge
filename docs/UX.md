@@ -86,7 +86,9 @@ The same rules, on one screen. Layout at 80x24, top to bottom:
 - **Header:** `dredge › <root>` on the left; on the right the volume label, file system and
   `scanned X ago` (amber `! scanned N days ago` when stale), or `scanning · <progress>`.
 - **Totals:** `X used of T (P%) · F free`, or `X in this folder` when the root is not a volume.
-- **Bar:** space by category. A pointer under the bar (`└ Developer 12.3 GiB` or `… ┘`) names
+- **Bar:** space by category, drawn in braille dots (2x4 per cell) in each category's ink on the
+  terminal's own background, sparse at the top and solid at the bottom; the focused category is
+  densest. No icon font or Nerd Font is needed. A pointer under the bar (`└ Developer 12.3 GiB` or `… ┘`) names
   the focused segment, and a legend follows.
 - **Inside <category>:** the focused category's largest paths, numbered, each with a mini bar,
   size, path, and `◆ reclaimable` when a hint covers it.
