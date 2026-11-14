@@ -3,8 +3,9 @@
 //! Every function maps its arguments to strings, so the same input gives the same bytes. The
 //! caller decides what the terminal supports ([`Caps`]) and where the text goes.
 //!
-//! The look: each segment is a pale tinted block filled with a regular dot grid in the
-//! category's saturated ink. A 4x4 Bayer matrix picks which sub-cells carry a dot; the dot
+//! The look: each segment is a field of fine braille dots in the category's saturated ink, on the
+//! terminal's own background (`Glyphs::Braille`, the default). The half-block form fills a pale
+//! tinted block with a regular dot grid in the ink instead. A 4x4 Bayer matrix picks which sub-cells carry a dot; the dot
 //! density depends on whether the segment is focused.
 
 #![forbid(unsafe_code)]
@@ -350,6 +351,8 @@ enum Col {
     Idx(u8),
     /// A 16-color foreground code; the background code is this plus 10.
     Sgr(u8),
+    /// The terminal's own color (SGR 39 or 49).
+    Default,
 }
 
 fn cube(v: u8) -> u8 {
@@ -377,6 +380,7 @@ fn params(c: Col, bg: bool) -> String {
         Col::Rgb(r, g, b) => format!("{};2;{r};{g};{b}", if bg { 48 } else { 38 }),
         Col::Idx(n) => format!("{};5;{n}", if bg { 48 } else { 38 }),
         Col::Sgr(n) => (if bg { n + 10 } else { n }).to_string(),
+        Col::Default => (if bg { 49 } else { 39 }).to_string(),
     }
 }
 
@@ -614,6 +618,19 @@ pub fn render_bar(
     }
 
     let tier = caps.color;
+    if caps.glyphs == Glyphs::Braille {
+        // Fine dots in each ink on the terminal's own background (see `dot_bar`).
+        return dot_bar(segments, width, 2, focus)
+            .into_iter()
+            .map(|row| {
+                let mut p = Painter::new();
+                for c in row {
+                    p.cell(color(tier, c.ink, false), Col::Default, c.ch);
+                }
+                p.finish()
+            })
+            .collect();
+    }
     bar_cells(segments, width, focus, caps.glyphs)
         .into_iter()
         .map(|row| {
