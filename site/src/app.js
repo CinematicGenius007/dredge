@@ -305,6 +305,15 @@ const INSTALL_CARD = {
       [`--git ${REPO}`, `builds straight from ${REPO_SHORT}; no release needed`],
       ["dredge-cli", "the package to build. It installs one binary: dredge"],
     ] },
+    { label: "homebrew", idle: "macOS · prebuilt, unsigned", parts: [
+      ["brew install", "downloads a prebuilt release and puts dredge on your PATH"],
+      ["CinematicGenius007/tap/dredge", "the dredge formula in the CinematicGenius007 tap"],
+    ] },
+    { label: "scoop", idle: "Windows · unsigned, so Smart App Control blocks it", parts: [
+      ["scoop bucket add cinematicgenius https://github.com/CinematicGenius007/scoop-bucket", "adds the bucket that lists dredge"],
+      [";", "then runs the next command"],
+      ["scoop install cinematicgenius/dredge", "downloads the prebuilt release and puts dredge on your PATH"],
+    ] },
     { label: "from a clone", idle: "read the code first, then build it", parts: [
       [`git clone ${REPO}`, "downloads the source into ./dredge"],
       ["&&", "runs the next command only if the last one worked"],
@@ -602,7 +611,7 @@ const GRID_HEAD = `${sp("d", "      SIZE   SHARE  ")}<span class="b10">         
 const STEPS = [
   {
     cmd: INSTALL, title: "Install",
-    about: "dredge is one Rust binary. Cargo builds it; prebuilt releases are coming.",
+    about: "dredge is one Rust binary. Cargo builds it, or install a prebuilt release with Homebrew or Scoop.",
     async run() {
       await o.lines([
         `    ${sp("ok b", "Updating")} git repository \`${esc(REPO)}\``,
@@ -731,8 +740,8 @@ const COMMANDS = {
     o.line(next("dredge scan ~", "then read your home folder once"));
   },
   download() {
-    o.line(`${sp("w", "!")} no prebuilt release yet · releases will appear at <a href="${REPO}/releases" rel="noopener">github.com/CinematicGenius007/dredge/releases</a>`);
-    o.line(next("install", "build it with Cargo for now"));
+    o.line(`${sp("w", "!")} prebuilt releases (unsigned) are at <a href="${REPO}/releases" rel="noopener">github.com/CinematicGenius007/dredge/releases</a>`);
+    o.line(next("install", "Homebrew, Scoop and Cargo commands"));
   },
   mcp() {
     o.line(sp("f", "dredge mcp is a read-only stdio MCP server. Pick your client:"));

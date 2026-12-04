@@ -10,7 +10,22 @@ Source: https://github.com/CinematicGenius007/dredge · Site: %SITE_URL%/
 cargo install --git https://github.com/CinematicGenius007/dredge dredge-cli
 ```
 
-The package is `dredge-cli`; the binary is `dredge`. It needs Rust's Cargo (https://rustup.rs). There are no prebuilt releases yet.
+The package is `dredge-cli`; the binary is `dredge`. It needs Rust's Cargo (https://rustup.rs).
+
+Prebuilt releases, macOS:
+
+```sh
+brew install CinematicGenius007/tap/dredge
+```
+
+Windows:
+
+```powershell
+scoop bucket add cinematicgenius https://github.com/CinematicGenius007/scoop-bucket
+scoop install cinematicgenius/dredge
+```
+
+Release builds are unsigned: Windows Smart App Control blocks unsigned programs.
 
 ## Tutorial
 

@@ -7,7 +7,7 @@ JSON to scripts, and a stdio MCP server for AI agents.
 Supported platforms: Windows, macOS and Linux. Windows is the primary development platform;
 macOS and Linux run the same code. CI builds, lints and tests on all three.
 
-Status: early development. There is no release yet, so install from source.
+Status: early development.
 
 ## Read-only
 
@@ -22,7 +22,23 @@ Read [SECURITY.md](SECURITY.md) for what counts as a security issue.
 
 ## Install
 
-Install from a clone of this repository with Cargo. Prebuilt GitHub Releases and package-manager templates are documented, but no release or package-manager listing is published yet:
+Windows, with [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add cinematicgenius https://github.com/CinematicGenius007/scoop-bucket
+scoop install cinematicgenius/dredge
+```
+
+macOS, with [Homebrew](https://brew.sh):
+
+```bash
+brew install CinematicGenius007/tap/dredge
+```
+
+Release builds are unsigned: Windows Smart App Control blocks unsigned programs. Archives and `SHA256SUMS` are also on the
+[releases page](https://github.com/CinematicGenius007/dredge/releases), including a Linux x64 build.
+
+From source, with Cargo, in a clone of this repository:
 
 ```bash
 cargo install --path crates/dredge-cli
