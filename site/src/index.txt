@@ -13,6 +13,10 @@
   It never deletes anything.
 
   1  Install       cargo install --git https://github.com/CinematicGenius007/dredge dredge-cli
+     macOS         brew install CinematicGenius007/tap/dredge
+     Windows       scoop bucket add cinematicgenius https://github.com/CinematicGenius007/scoop-bucket
+                   scoop install cinematicgenius/dredge
+                   (unsigned: Smart App Control blocks it)
   2  Scan once     dredge scan ~
   3  Browse        dredge browse ~
   4  Insights      dredge insights ~        ◆ space that rebuilds itself, with the command

@@ -1,6 +1,29 @@
 # Installing and upgrading dredge
 
-The sections up to "macOS and Linux" are for Windows and use PowerShell. If `cargo` is not
+## Package managers
+
+Windows, with Scoop:
+
+```powershell
+scoop bucket add cinematicgenius https://github.com/CinematicGenius007/scoop-bucket
+scoop install cinematicgenius/dredge
+```
+
+macOS, with Homebrew:
+
+```bash
+brew install CinematicGenius007/tap/dredge
+```
+
+Release builds are unsigned: Windows Smart App Control blocks unsigned programs.
+
+With either one, `dredge` is on `PATH`, so register the MCP server with
+`claude mcp add dredge --scope user -- dredge mcp`. The rest of this page covers installing from
+source.
+
+## From source
+
+The sections from here up to "macOS and Linux" are for Windows and use PowerShell. If `cargo` is not
 found, open a new terminal so `PATH` picks up `~\.cargo\bin`. macOS and Linux have their own
 section below.
 
@@ -150,7 +173,7 @@ root's snapshot, so none of this is needed for a fresh scan.
 
 ## Prebuilt release binaries
 
-Tagged releases will attach archives for Windows x64, macOS Apple Silicon, macOS Intel, and Linux x64 to the GitHub Releases page. Download the archive for your platform and `SHA256SUMS`, then verify before extracting:
+Tagged releases attach archives for Windows x64, macOS Apple Silicon, macOS Intel, and Linux x64 to the GitHub Releases page. Download the archive for your platform and `SHA256SUMS`, then verify before extracting:
 
 ```powershell
 # Windows PowerShell: compare this output with the matching line in SHA256SUMS
@@ -164,7 +187,7 @@ shasum -a 256 -c SHA256SUMS
 tar -xzf dredge-vX.Y.Z-aarch64-apple-darwin.tar.gz
 ```
 
-Replace `X.Y.Z` with the release version. The checksum file is published alongside the archives. Releases are not yet available; until a tagged release exists, install from source with `cargo install --path crates/dredge-cli`.
+Replace `X.Y.Z` with the release version. The checksum file is published alongside the archives.
 
 ## Shell completions
 
@@ -183,8 +206,7 @@ dredge completions powershell >> $PROFILE
 dredge completions elvish > ~/.config/elvish/lib/dredge.elv
 ```
 
-## Package managers (planned)
+## winget (planned)
 
-Homebrew, Scoop, and winget packages are **planned, not available yet**. The files in
-[`docs/packaging/`](packaging/) are clearly marked templates with placeholder URLs and hashes;
-nothing is published through these package managers.
+A winget package is **not available yet**. The files in [`docs/packaging/`](packaging/) are
+templates with placeholder URLs and hashes, not the published Scoop or Homebrew manifests.
