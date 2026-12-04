@@ -130,8 +130,9 @@ enum Command {
         /// Draw the segment of this category densely (e.g. `developer`).
         #[arg(long, value_name = "CATEGORY")]
         focus: Option<String>,
-        /// Dot glyphs for the color tiers.
-        #[arg(long, value_enum, default_value_t = GlyphMode::Half)]
+        /// Dot glyphs for the color tiers: `braille` (default, fine dots on your background),
+        /// `half` (pale tinted blocks) or `ascii`.
+        #[arg(long, value_enum, default_value_t = GlyphMode::Braille)]
         glyphs: GlyphMode,
     },
     /// Browse space interactively in the terminal (not JSON). Needs a terminal on stdout.

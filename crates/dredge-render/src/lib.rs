@@ -3,8 +3,9 @@
 //! Every function maps its arguments to strings, so the same input gives the same bytes. The
 //! caller decides what the terminal supports ([`Caps`]) and where the text goes.
 //!
-//! The look: each segment is a pale tinted block filled with a regular dot grid in the
-//! category's saturated ink. A 4x4 Bayer matrix picks which sub-cells carry a dot; the dot
+//! The look: each segment is a field of fine braille dots in the category's saturated ink, on the
+//! terminal's own background (`Glyphs::Braille`, the default). The half-block form fills a pale
+//! tinted block with a regular dot grid in the ink instead. A 4x4 Bayer matrix picks which sub-cells carry a dot; the dot
 //! density depends on whether the segment is focused.
 
 #![forbid(unsafe_code)]
@@ -350,6 +351,8 @@ enum Col {
     Idx(u8),
     /// A 16-color foreground code; the background code is this plus 10.
     Sgr(u8),
+    /// The terminal's own color (SGR 39 or 49).
+    Default,
 }
 
 fn cube(v: u8) -> u8 {
@@ -377,6 +380,7 @@ fn params(c: Col, bg: bool) -> String {
         Col::Rgb(r, g, b) => format!("{};2;{r};{g};{b}", if bg { 48 } else { 38 }),
         Col::Idx(n) => format!("{};5;{n}", if bg { 48 } else { 38 }),
         Col::Sgr(n) => (if bg { n + 10 } else { n }).to_string(),
+        Col::Default => (if bg { 49 } else { 39 }).to_string(),
     }
 }
 
@@ -528,6 +532,75 @@ pub fn bar_cells(
         .collect()
 }
 
+/// One braille cell of the dot bar: the glyph and the ink its dots are drawn in. The background
+/// is left to the terminal, so the bar reads on dark and light themes alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DotCell {
+    pub ch: char,
+    pub ink: Ink,
+}
+
+/// Dot density, in sixteenths, for dot row `y` of `h`: sparse at the top, full at the bottom, so
+/// each segment reads as a heap of fine dots (the Paper board's bar). `level` is the segment's
+/// weight in sixteenths at the bottom row.
+fn ramp(level: u8, y: usize, h: usize) -> u8 {
+    // Linear from a quarter of the level on the top row to the whole level on the bottom row.
+    let last = h.saturating_sub(1).max(1) as u32;
+    let y = (y as u32).min(last);
+    let k = u32::from(level) * (last + 3 * y) / (4 * last);
+    k.min(16) as u8
+}
+
+/// Bottom-row density per segment: the focused one is solid, the others half, free space a grain.
+fn level(ink: Ink, idx: usize, focus: Option<usize>) -> u8 {
+    match (ink, focus) {
+        (Ink::Free, _) => 2,
+        (_, None) => 12,
+        (_, Some(f)) if f == idx => 16,
+        _ => 8,
+    }
+}
+
+/// The bar as `rows` lines of braille cells, each `width` cells wide (2x4 dots per cell). Dots
+/// follow a 4x4 Bayer matrix with a density that grows towards the bottom. Column widths are the
+/// same as [`bar_cells`] and [`segment_spans`].
+pub fn dot_bar(
+    segments: &[Segment],
+    width: usize,
+    rows: usize,
+    focus: Option<usize>,
+) -> Vec<Vec<DotCell>> {
+    let cols = columns(segments, width);
+    let h = 4 * rows.max(1);
+    (0..rows.max(1))
+        .map(|r| {
+            cols.iter()
+                .enumerate()
+                .map(|(x, &c)| {
+                    let (ink, lv) = match c {
+                        Some(i) => (segments[i].ink, level(segments[i].ink, i, focus)),
+                        None => (Ink::Free, level(Ink::Free, 0, focus)),
+                    };
+                    let mut bits = 0;
+                    for dy in 0..4 {
+                        let y = 4 * r + dy;
+                        let k = ramp(lv, y, h);
+                        for dx in 0..2 {
+                            if on(2 * x + dx, y, k) {
+                                bits |= braille_bit(dx, dy);
+                            }
+                        }
+                    }
+                    DotCell {
+                        ch: char::from_u32(0x2800 + bits).unwrap_or(' '),
+                        ink,
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// Draws the bar: 1 or 2 lines, each exactly `width` cells wide. `focus` is an index into
 /// `segments`.
 pub fn render_bar(
@@ -545,6 +618,19 @@ pub fn render_bar(
     }
 
     let tier = caps.color;
+    if caps.glyphs == Glyphs::Braille {
+        // Fine dots in each ink on the terminal's own background (see `dot_bar`).
+        return dot_bar(segments, width, 2, focus)
+            .into_iter()
+            .map(|row| {
+                let mut p = Painter::new();
+                for c in row {
+                    p.cell(color(tier, c.ink, false), Col::Default, c.ch);
+                }
+                p.finish()
+            })
+            .collect();
+    }
     bar_cells(segments, width, focus, caps.glyphs)
         .into_iter()
         .map(|row| {
@@ -841,6 +927,31 @@ mod tests {
             .collect();
         assert!(!text.contains('\x1b'));
         assert!(text.contains("Apps"));
+    }
+
+    #[test]
+    fn dot_bar_is_denser_at_the_bottom_and_for_the_focus() {
+        let segs = segs();
+        let dots = |c: &DotCell| (c.ch as u32 - 0x2800).count_ones();
+        let rows = dot_bar(&segs, 40, 2, Some(0));
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.len() == 40));
+        let count =
+            |r: &[DotCell], ink: Ink| -> u32 { r.iter().filter(|c| c.ink == ink).map(dots).sum() };
+        let ink = segs[0].ink;
+        assert!(count(&rows[1], ink) > count(&rows[0], ink));
+        let other = dot_bar(&segs, 40, 2, Some(1));
+        assert!(count(&rows[1], ink) > count(&other[1], ink));
+        // The focused segment's bottom dot row is solid.
+        let (at, w) = segment_spans(&segs, 40)[0].unwrap();
+        assert!(rows[1][at..at + w]
+            .iter()
+            .all(|c| (c.ch as u32 - 0x2800) & 0xc0 == 0xc0));
+        // Every cell is braille, so the width is exact.
+        assert!(rows
+            .iter()
+            .flatten()
+            .all(|c| ('\u{2800}'..='\u{28ff}').contains(&c.ch)));
     }
 
     #[test]
