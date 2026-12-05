@@ -448,21 +448,17 @@ mod tests {
 
     #[test]
     fn tui_root_prefers_arg_then_focus_then_cwd() {
-        let roots = vec!["/f1".to_string(), "/f2".to_string()];
-        assert_eq!(tui_root(Some("/x".into()), &roots).unwrap(), "/x");
-        assert_eq!(tui_root(None, &roots).unwrap(), "/f1");
-        let cwd = std::env::current_dir()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned();
+        // Absolute paths built from the working directory, so they are absolute on Windows too.
+        let cwd = dredge_core::util::current_dir_string();
+        let sep = std::path::MAIN_SEPARATOR;
+        let at = |name: &str| format!("{cwd}{sep}{name}");
+        let roots = vec![at("f1"), at("f2")];
+        assert_eq!(tui_root(Some(at("x")), &roots).unwrap(), at("x"));
+        assert_eq!(tui_root(None, &roots).unwrap(), at("f1"));
         assert_eq!(tui_root(None, &[]).unwrap(), cwd);
         // Relative paths become absolute, as the engine stores them.
-        let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(tui_root(Some(".".into()), &[]).unwrap(), cwd);
-        assert_eq!(
-            tui_root(Some("a/../b".into()), &[]).unwrap(),
-            format!("{cwd}{sep}b")
-        );
+        assert_eq!(tui_root(Some("a/../b".into()), &[]).unwrap(), at("b"));
     }
 
     #[test]
