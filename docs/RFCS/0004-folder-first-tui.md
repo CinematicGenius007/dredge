@@ -37,7 +37,7 @@ People compared the TUI with other disk browsers and found it harder to start wi
 - **Browse is home.** The screen is one folder: a lead line (`size · N items, largest first`,
   free space on the right at a volume root), a line naming the colors on screen, then one row
   per child: size, share, bar, name. A `../` row goes up. The largest cleanup hint inside the
-  folder sits above the footer, with `i all N`.
+  folder sits above the footer, with `N here · i all`.
 - **Rows carry the color.** A new library method, `Engine::mix_within(root, paths)`, returns
   the bytes per category under each path from the classes already computed for
   `categories`. The TUI draws the bar's length from the share and splits its cells between the

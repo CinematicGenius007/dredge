@@ -487,6 +487,9 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
         }
         Event::Browsed(Ok(listing)) => {
             s.reopen = None;
+            // An empty stack means this listing opens a fresh snapshot: keep a note such as
+            // "scan complete". Errors, and any note once you move between folders, are cleared.
+            let fresh = s.stack.is_empty() && s.status.as_ref().is_some_and(|st| !st.error);
             let under_root = {
                 let p = Path::new(&listing.path);
                 p != Path::new(&s.root) && p.starts_with(&s.root)
@@ -515,7 +518,9 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
             }
             s.view = View::Browse;
             s.filtering = false;
-            s.status = None;
+            if !fresh {
+                s.status = None;
+            }
         }
         Event::Browsed(Err(e)) => {
             s.pending = Pending::Push;
@@ -1349,6 +1354,18 @@ mod tests {
         assert_eq!(fx, vec![Effect::Browse("/data".into())]);
         let s = browsed(s, listing("/data", 2));
         assert_eq!(s.stack.len(), 1);
+        assert_eq!(s.status.unwrap().text, "scan complete");
+    }
+
+    #[test]
+    fn a_finished_scan_says_so_after_reopening() {
+        let s = browsed(press(home(), Key::Enter).0, listing("/data/e0", 2));
+        let s = update(press(s, Key::Char('r')).0, Event::ScanDone(Ok(()))).0;
+        let s = update(s, Event::Overview(Ok(Some(overview())))).0;
+        let s = browsed(s, listing("/data/e0", 2));
+        assert_eq!(s.status.as_ref().unwrap().text, "scan complete");
+        // The note goes once you move.
+        let s = browsed(press(s, Key::Enter).0, listing("/data/e0/e0", 1));
         assert!(s.status.is_none());
     }
 

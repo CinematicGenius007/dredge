@@ -46,11 +46,19 @@ function rowsHtml(rows, total) {
 }
 /** Shows what the pointed-at row holds in `note`, and the idle text when nothing is. */
 function hoverRows(el, rows, note, idle) {
-  const show = (li) => { note.innerHTML = li ? `${sp("b", rows[li.dataset.i].name)} ${sp("f", mixText(rows[li.dataset.i]))}` : idle; };
-  el.addEventListener("pointerover", (e) => show(e.target.closest(".row")));
-  el.addEventListener("focusin", (e) => show(e.target.closest(".row")));
-  el.addEventListener("pointerleave", () => show(null));
-  el.addEventListener("focusout", () => show(null));
+  // The HUD reuses one element for every folder: drop the listeners for the rows it showed before.
+  el._rowsAbort?.abort();
+  const ac = new AbortController();
+  el._rowsAbort = ac;
+  const opt = { signal: ac.signal };
+  const show = (li) => {
+    const r = li && rows[li.dataset.i];
+    note.innerHTML = r ? `${sp("b", r.name)} ${sp("f", mixText(r))}` : idle;
+  };
+  el.addEventListener("pointerover", (e) => show(e.target.closest(".row")), opt);
+  el.addEventListener("focusin", (e) => show(e.target.closest(".row")), opt);
+  el.addEventListener("pointerleave", () => show(null), opt);
+  el.addEventListener("focusout", () => show(null), opt);
   show(null);
 }
 
@@ -559,7 +567,7 @@ const STEPS = [
         keyHtml(HOME.rows) + rowsHtml(HOME.rows, HOME.bytes) +
         `<p class="line rows-note"></p>`);
       hoverRows(blk.querySelector(".rows"), HOME.rows, blk.querySelector(".rows-note"),
-        `${sp("h", "◆")} <b>18.4 GiB</b> ${sp("f", "reclaimable in")} Library/Developer/Xcode/DerivedData/  ${sp("f", "· i all 27")}`);
+        `${sp("h", "◆")} <b>18.4 GiB</b> ${sp("f", "reclaimable in")} Library/Developer/Xcode/DerivedData/  ${sp("f", "· 27 here · i all")}`);
       await o.wait(60);
       await o.lines([
         `${sp("b", "↵")} ${sp("f", "open")}   ${sp("b", "←")} ${sp("f", "back")}   ${sp("b", "/")} ${sp("f", "filter")}   ${sp("b", "tab")} ${sp("f", "kinds")}   ${sp("b", "i")} ${sp("f", "insights")}   ${sp("b", "?")} ${sp("f", "help")}   ${sp("b", "q")} ${sp("f", "quit")}`,

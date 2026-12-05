@@ -796,7 +796,8 @@ fn hint_row(s: &State, w: usize, theme: Theme) -> Line<'static> {
         .ok()
         .filter(|r| !r.as_os_str().is_empty())
         .map_or_else(|| top.path.clone(), |r| r.to_string_lossy().into_owned());
-    let right = format!("i all {n}");
+    // `n` counts the hints in this folder; `i` lists every hint under the root.
+    let right = format!("{n} here \u{b7} i all");
     let lead = format!("{} reclaimable in ", top.human);
     let room = w.saturating_sub(2 + UnicodeWidthStr::width(lead.as_str()) + right.len() + 3);
     let (path, _) = path_spans(&rel, true, room.max(8));
@@ -960,8 +961,8 @@ fn live_rows(buf: &mut Buffer, p: &Progress, area: Rect, mut row: usize, theme: 
     );
     let total = p.bytes.max(1) as f64;
     for (l, size) in shown.iter().zip(&sizes) {
-        let pct = l.bytes as f64 / total * 100.0;
-        let frac = (pct / 100.0).min(1.0);
+        let pct = (l.bytes as f64 / total * 100.0).min(100.0);
+        let frac = pct / 100.0;
         let size_style = if l.done { Style::new() } else { DIM };
         let mut spans = cols.lead(
             false,
@@ -1411,7 +1412,7 @@ mod tests {
             "notes.txt",
             "empty/",
             "\u{25c6} 0 GiB reclaimable in proj/p0/",
-            "i all 3",
+            "3 here \u{b7} i all",
             "\u{21b5} open",
             "tab kinds",
             "i insights",

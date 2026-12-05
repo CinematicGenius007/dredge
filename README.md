@@ -131,7 +131,7 @@ browser opens when it finishes.
      58.2 GiB   18%  ████────────────────────  scratch/
      21.0 GiB    7%  ██──────────────────────  archive/
 
-  ◆ 41.8 GiB reclaimable in nebula/dredge/target/                     i all 12
+  ◆ 41.8 GiB reclaimable in nebula/dredge/target/             12 here · i all
   ↵ open   ← back   / filter   tab kinds   i insights          ? help   q quit
 ```
 

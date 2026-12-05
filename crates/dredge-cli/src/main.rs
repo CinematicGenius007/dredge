@@ -232,16 +232,16 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 /// Root for `dredge tui` when no path is given: the first focus root, else the cwd.
 #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+/// The folder the TUI opens, made absolute the way the engine stores paths, so the TUI can
+/// compare it with the paths its listings carry.
 fn tui_root(path: Option<String>, focus_roots: &[String]) -> Result<String, String> {
-    if let Some(p) = path {
-        return Ok(p);
-    }
-    if let Some(first) = focus_roots.first() {
-        return Ok(first.clone());
-    }
-    std::env::current_dir()
-        .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| format!("cannot read the current directory: {e}"))
+    let cwd = std::env::current_dir()
+        .map(|p| dredge_core::util::strip_verbatim(&p.to_string_lossy()))
+        .map_err(|e| format!("cannot read the current directory: {e}"))?;
+    let chosen = path
+        .or_else(|| focus_roots.first().cloned())
+        .unwrap_or_else(|| cwd.clone());
+    Ok(dredge_core::util::absolutize(&chosen, &cwd))
 }
 
 #[cfg(feature = "tui")]
@@ -336,15 +336,13 @@ fn main() -> ExitCode {
     let engine = Engine::new(cfg.clone());
 
     let Some(command) = cli.command else {
-        // Bare `dredge`: the browser on a terminal, the usage text anywhere else.
-        if std::io::stdout().is_terminal() && std::io::stdin().is_terminal() {
-            let here = std::env::current_dir().map(|p| p.to_string_lossy().into_owned());
-            return match here {
-                Ok(here) => run_tui(cfg, Some(here)),
-                Err(e) => fail(format!("cannot read the current directory: {e}")),
-            };
+        // Bare `dredge`: the browser on a terminal. Anywhere else, or when JSON was asked for,
+        // the usage text on stderr, so stdout stays for JSON.
+        let terminal = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+        if terminal && !cli.json && !cli.pretty {
+            return run_tui(cfg, Some(".".into()));
         }
-        let _ = Cli::command().print_help();
+        eprint!("{}", Cli::command().render_help());
         return ExitCode::from(2);
     };
     let outputs: Vec<Output> = match command {
@@ -458,6 +456,13 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(tui_root(None, &[]).unwrap(), cwd);
+        // Relative paths become absolute, as the engine stores them.
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(tui_root(Some(".".into()), &[]).unwrap(), cwd);
+        assert_eq!(
+            tui_root(Some("a/../b".into()), &[]).unwrap(),
+            format!("{cwd}{sep}b")
+        );
     }
 
     #[test]

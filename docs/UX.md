@@ -95,7 +95,7 @@ opens it on the current folder. Layout at 80x24, top to bottom:
   shows a sliver. Folders end in `/`; files and empty folders are faint. Under 60 columns the bar
   narrows, and it is dropped before the name is cut. A `../` row leads back up.
 - **Hint:** the largest cleanup hint inside this folder, `◆ <size> reclaimable in <path>`,
-  with `i all N` on the right. Hidden on terminals shorter than 14 rows.
+  with `N here · i all` on the right: the hints in this folder, and the key that lists all of them. Hidden on terminals shorter than 14 rows.
 - **Footer:** the keys that work on this screen; `? help  q quit` is always kept.
 
 `Tab` shows space by kind instead: each kind with its share, then its largest paths;

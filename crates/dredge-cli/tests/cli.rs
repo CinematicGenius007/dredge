@@ -572,7 +572,9 @@ fn bare_dredge_without_a_terminal_prints_usage() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let text = String::from_utf8(out.stdout).unwrap();
+    // Usage goes to stderr: stdout is only ever JSON.
+    assert!(out.stdout.is_empty());
+    let text = String::from_utf8(out.stderr).unwrap();
     assert!(text.contains("Usage:") && text.contains("tui"), "{text}");
     assert!(!text.contains("bar "), "{text}");
     assert!(!f.data.exists(), "no scan without a command");
