@@ -501,11 +501,11 @@ const STEPS = [
     async run() {
       await o.lines([
         `    ${sp("ok b", "Updating")} git repository \`${esc(REPO)}\``,
-        `   ${sp("ok b", "Compiling")} dredge-core v0.2.0`,
-        `   ${sp("ok b", "Compiling")} dredge-render v0.2.0`,
-        `   ${sp("ok b", "Compiling")} dredge-cli v0.2.0`,
+        `   ${sp("ok b", "Compiling")} dredge-core v0.3.0`,
+        `   ${sp("ok b", "Compiling")} dredge-render v0.3.0`,
+        `   ${sp("ok b", "Compiling")} dredge-cli v0.3.0`,
         `    ${sp("ok b", "Finished")} \`release\` profile [optimized] target(s) in 48.20s`,
-        `   ${sp("ok b", "Installed")} package \`dredge-cli v0.2.0\` (executable \`dredge\`)`,
+        `   ${sp("ok b", "Installed")} package \`dredge-cli v0.3.0\` (executable \`dredge\`)`,
       ], 45);
       o.html(card(INSTALL_CARD));
     },
