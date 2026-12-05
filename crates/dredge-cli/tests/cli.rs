@@ -564,88 +564,20 @@ fn mcp_categories_insights_and_doctor_are_byte_identical_to_the_cli() {
     assert_eq!(v["kind"], "categories");
 }
 
-#[cfg(unix)]
 #[test]
-fn bar_never_emits_control_bytes_from_file_names() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("evil\x1b]0;pwn\x07dir\u{202e}");
-    let nm = root.join("node_modules");
-    fs::create_dir_all(&nm).unwrap();
-    fs::write(root.join("package-lock.json"), b"{}").unwrap();
-    fs::write(nm.join("blob.bin"), vec![9u8; 101 * MIB]).unwrap();
-    let data = tmp.path().join("data");
-    let root_s = root.to_string_lossy().into_owned();
-    let run = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_dredge"))
-            .args(args)
-            .env("DREDGE_DATA_DIR", &data)
-            .env_remove("DREDGE_FOCUS_ROOTS")
-            .output()
-            .unwrap()
-    };
-    assert!(run(&["scan", &root_s]).status.success());
-    let out = run(&["bar", &root_s, "--color", "never", "--width", "300"]);
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(text.contains("Tip:"), "insight expected: {text}");
-    assert!(text.contains("\\u{1b}"), "{text}");
-    assert!(
-        text.bytes().all(|b| (b >= 0x20 && b != 0x7f) || b == b'\n'),
-        "control byte in {text:?}"
-    );
-    assert!(!text.contains('\u{202e}'));
-}
-
-#[test]
-fn bar_prints_plain_text_not_json() {
+fn bare_dredge_without_a_terminal_prints_usage() {
     let f = Fixture::new();
-    f.scan();
     let out = Command::new(env!("CARGO_BIN_EXE_dredge"))
-        .args(["bar", &f.root(), "--color", "never", "--width", "40"])
-        .env("DREDGE_DATA_DIR", &f.data)
-        .env_remove("DREDGE_FOCUS_ROOTS")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let text = String::from_utf8(out.stdout).unwrap();
-    assert!(!text.contains('\x1b'), "escape codes in plain output");
-    assert!(serde_json::from_str::<Value>(&text).is_err());
-    let lines: Vec<&str> = text.lines().collect();
-    assert!(lines[0].chars().count() <= 40, "{text}");
-    assert_eq!(lines[1].chars().count(), 40, "{text}");
-    assert!(lines[1].chars().all(|c| "#=+%*@&:;!.".contains(c)));
-    assert!(text.contains("Developer"), "{text}");
-    assert!(text.contains("Photos"), "{text}");
-
-    // Piped stdout in auto mode is plain too; an unknown focus fails on stderr only.
-    let (auto, ok) = f.run(&["bar", &f.root(), "--width", "20", "--focus", "photos"]);
-    assert!(ok && !auto.contains('\x1b'));
-    let bad = Command::new(env!("CARGO_BIN_EXE_dredge"))
-        .args(["bar", &f.root(), "--focus", "nope"])
         .env("DREDGE_DATA_DIR", &f.data)
         .output()
         .unwrap();
-    assert!(!bad.status.success());
-    assert!(bad.stdout.is_empty());
-    let error = String::from_utf8(bad.stderr).unwrap();
-    assert!(
-        error.contains("valid categories:")
-            && error.contains("developer")
-            && error.contains("trash"),
-        "{error}"
-    );
-    let absent = Command::new(env!("CARGO_BIN_EXE_dredge"))
-        .args(["bar", &f.root(), "--focus", "music", "--color", "never"])
-        .env("DREDGE_DATA_DIR", &f.data)
-        .output()
-        .unwrap();
-    assert!(absent.status.success());
-    assert!(String::from_utf8(absent.stderr)
-        .unwrap()
-        .contains("category `music` has no space"));
-    let (unfocused, ok) = f.run(&["bar", &f.root(), "--color", "never"]);
-    assert!(ok);
-    assert_eq!(String::from_utf8(absent.stdout).unwrap(), unfocused);
+    assert_eq!(out.status.code(), Some(2));
+    // Usage goes to stderr: stdout is only ever JSON.
+    assert!(out.stdout.is_empty());
+    let text = String::from_utf8(out.stderr).unwrap();
+    assert!(text.contains("Usage:") && text.contains("tui"), "{text}");
+    assert!(!text.contains("bar "), "{text}");
+    assert!(!f.data.exists(), "no scan without a command");
 }
 
 #[test]

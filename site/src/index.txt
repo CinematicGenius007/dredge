@@ -20,7 +20,7 @@
   2  Scan once     dredge scan ~
   3  Browse        dredge browse ~
   4  Insights      dredge insights ~        ◆ space that rebuilds itself, with the command
-  5  At a glance   dredge bar ~ --focus developer
+  5  Walk it       dredge                   folders largest first, colored by kind
   6  Your agent    claude mcp add dredge --scope user -- dredge mcp
 
   Rules

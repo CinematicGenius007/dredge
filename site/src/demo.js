@@ -88,13 +88,19 @@ export function analyze(files) {
     for (let x = d; x; x = x.parent) x.bytes += size;
   }
 
-  // Categories: a directory rule claims its whole subtree; then the file extension decides.
-  const cats = {};
-  const add = (k, b) => { if (b) cats[k] = (cats[k] || 0) + b; };
-  (function walk(d, claimed) {
-    for (const [name, sub] of d.dirs) walk(sub, claimed || dirRule(name, d));
-    for (const [f, b] of d.files) add(claimed || categorize(f), b);
-  })(root, dirRule(root.name, null));
+  // Kinds: a directory rule claims its whole subtree; then the file extension decides. Each
+  // top-level entry keeps its own mix, for the bar on its row.
+  const cats = {}, mixes = new Map();
+  const add = (top, k, b) => {
+    if (!b) return;
+    cats[k] = (cats[k] || 0) + b;
+    const m = mixes.get(top) ?? mixes.set(top, {}).get(top);
+    m[k] = (m[k] || 0) + b;
+  };
+  (function walk(d, claimed, top) {
+    for (const [name, sub] of d.dirs) walk(sub, claimed || dirRule(name, d), top ?? sub);
+    for (const [f, b] of d.files) add(top ?? root, claimed || categorize(f), b);
+  })(root, dirRule(root.name, null), null);
 
   // Hints: the first matching rule wins; nothing inside a match gets a second hint.
   const hints = [];
@@ -109,8 +115,8 @@ export function analyze(files) {
 
   let own = 0, nOwn = 0;
   for (const b of root.files.values()) { own += b; nOwn++; }
-  const kids = [...root.dirs.values()].map((d) => ({ name: d.name + "/", bytes: d.bytes }));
-  if (own) kids.push({ name: `(${nOwn} file${nOwn > 1 ? "s" : ""} directly inside)`, bytes: own, loose: true });
+  const kids = [...root.dirs.values()].map((d) => ({ name: d.name + "/", bytes: d.bytes, mix: mixes.get(d) ?? {} }));
+  if (own) kids.push({ name: `(${nOwn} file${nOwn > 1 ? "s" : ""} directly inside)`, bytes: own, loose: true, mix: mixes.get(root) ?? {} });
   kids.sort((a, b) => b.bytes - a.bytes);
 
   return {

@@ -18,7 +18,7 @@
 <meta property="og:image" content="%SITE_URL%/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="dredge: a dithered bar of disk space by category, with the line: Where did your disk go?">
+<meta property="og:image:alt" content="dredge: folders largest first, each bar colored by the kinds of data inside, with the line: Where did your disk go?">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="dredge: where did your disk go?">
 <meta name="twitter:description" content="A read-only disk space explorer for the terminal, with an MCP server for AI agents.">
@@ -46,7 +46,7 @@
       "applicationCategory": "DeveloperApplication",
       "applicationSubCategory": "Disk space analyzer",
       "operatingSystem": "macOS, Linux, Windows",
-      "softwareVersion": "0.2.0",
+      "softwareVersion": "0.3.0",
       "license": "https://opensource.org/licenses/MIT",
       "isAccessibleForFree": true,
       "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
@@ -96,7 +96,7 @@
   <header class="titlebar">
     <span class="lights" aria-hidden="true"><i></i><i></i><i></i></span>
     <span class="title">visitor@dredge: ~</span>
-    <button type="button" class="tb-btn" id="hud-btn" aria-expanded="true" aria-controls="hud" title="Show or hide the disk bar"><span class="hb" aria-hidden="true"></span><span class="tb-label">bar</span></button>
+    <button type="button" class="tb-btn" id="hud-btn" aria-expanded="true" aria-controls="hud" title="Show or hide the folder view"><span class="hb" aria-hidden="true"></span><span class="tb-label">folder</span></button>
     <div class="themes">
       <button type="button" class="tb-btn" id="theme-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="theme-menu" title="Terminal theme"><span class="sw" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span id="theme-name" class="tb-label">theme</span></button>
       <ul class="theme-menu" id="theme-menu" role="listbox" aria-label="Terminal theme" tabindex="-1" hidden></ul>
@@ -104,19 +104,17 @@
     <a class="tb-link" href="https://github.com/CinematicGenius007/dredge" rel="noopener">source<svg><use href="#i-ext"/></svg></a>
   </header>
 
-  <figure class="hud" id="hud" aria-label="Sample disk usage by category">
+  <figure class="hud" id="hud" aria-label="A sample home folder, largest first">
     <div class="hud-in">
-    <canvas id="hud-bar" aria-hidden="true"></canvas>
-    <figcaption class="hud-row">
-      <p class="pointer" id="pointer"><span class="tree">└</span> <b class="seg-name">~/</b> <span class="seg-size">455.6 GiB</span> <span class="seg-note">hover a color</span></p>
-      <ul class="legend" id="legend" aria-label="Categories"></ul>
-    </figcaption>
+    <p class="hud-head"><b>dredge</b> <span class="d">›</span> <b id="hud-root">~/</b><span class="f" id="hud-lead"></span></p>
+    <div id="hud-rows"></div>
+    <p class="hud-note" id="hud-note"></p>
     </div>
   </figure>
 
   <main class="out" id="out" tabindex="-1">
     <div class="boot">
-      <h1 class="line"><b>dredge</b> <span class="f">v0.2.0</span> <span class="d">·</span> where did your disk go?</h1>
+      <h1 class="line"><b>dredge</b> <span class="f">v0.3.0</span> <span class="d">·</span> where did your disk go?</h1>
       <p class="line f">A read-only disk explorer for macOS, Linux and Windows. It reads your disk once, saves a snapshot, <br>and answers in one screen: what is big, what rebuilds itself, and the command to clear it. <br>It never deletes anything. It also runs as an MCP server for Claude and other agents.</p>
 
       <div id="install"><pre class="line"><code>cargo install --git https://github.com/CinematicGenius007/dredge dredge-cli</code></pre></div>

@@ -1,7 +1,7 @@
 //! The thin shell: terminal setup and restore, the event loop, and effect execution. Every
 //! number it hands to the state machine comes from `Engine`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{self, Write};
 use std::panic;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::state::{
-    update, Cat, Effect, Entry, Event, Insight, Key, Listing, Overview, Progress, State,
+    update, Cat, Effect, Entry, Event, Insight, Key, Listing, Live, Overview, Progress, State,
     BROWSE_LIMIT,
 };
 use crate::view::{draw, Theme};
@@ -39,7 +39,7 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::NotATerminal => {
-                f.write_str("`dredge tui` needs a terminal on stdin and stdout; use `dredge bar` or the JSON commands in scripts")
+                f.write_str("`dredge tui` needs a terminal on stdin and stdout; use the JSON commands in scripts")
             }
             RunError::Io(e) => write!(f, "terminal error: {e}"),
         }
@@ -120,7 +120,7 @@ fn volume_of(engine: &Engine, root: &str) -> Option<Volume> {
         })
 }
 
-fn entry(r: &EntryRecord) -> Entry {
+fn entry(r: &EntryRecord, mix: Vec<(Ink, u64)>) -> Entry {
     Entry {
         name: r.name.clone(),
         path: r.path.clone(),
@@ -128,21 +128,64 @@ fn entry(r: &EntryRecord) -> Entry {
         bytes: r.allocated_bytes,
         human: r.human.clone(),
         pct_of_parent: r.pct_of_parent,
+        mix,
     }
 }
 
-pub fn load_browse(engine: &Engine, path: &str) -> Result<Listing, String> {
+/// Row colors already computed for one snapshot, by path. Walking a large folder for its kinds
+/// takes a noticeable moment, and people go back and forth between the same folders.
+#[derive(Default)]
+pub struct MixCache {
+    /// The snapshot the colors belong to: its root and when it was taken.
+    snapshot: (String, String),
+    by_path: HashMap<String, Vec<(Ink, u64)>>,
+}
+
+pub fn load_browse(engine: &Engine, mixes: &mut MixCache, path: &str) -> Result<Listing, String> {
     let q = Query::Browse {
         path: path.to_string(),
         limit: Some(BROWSE_LIMIT),
     };
     match engine.try_run(&q) {
-        Ok(Output::Browse(b)) => Ok(Listing {
-            path: b.summary.path.clone(),
-            human: b.summary.human.clone(),
-            entries: b.records.iter().map(entry).collect(),
-            remaining: b.summary.remaining_entries,
-        }),
+        Ok(Output::Browse(b)) => {
+            let snapshot = b
+                .snapshot
+                .as_ref()
+                .map(|r| (r.root.clone(), r.taken_at.clone()))
+                .unwrap_or_default();
+            if mixes.snapshot != snapshot {
+                mixes.snapshot = snapshot;
+                mixes.by_path.clear();
+            }
+            // What each row holds by kind, for its bar. A failure here only loses the colors.
+            let missing: Vec<String> = b
+                .records
+                .iter()
+                .filter(|r| !mixes.by_path.contains_key(&r.path))
+                .map(|r| r.path.clone())
+                .collect();
+            if !missing.is_empty() {
+                if let Ok(found) = engine.mix_within(&b.summary.path, &missing) {
+                    for (p, mix) in missing.into_iter().zip(found) {
+                        let mix = mix
+                            .into_iter()
+                            .map(|(c, n)| (Ink::from_category(c), n))
+                            .collect();
+                        mixes.by_path.insert(p, mix);
+                    }
+                }
+            }
+            Ok(Listing {
+                path: b.summary.path.clone(),
+                human: b.summary.human.clone(),
+                entries: b
+                    .records
+                    .iter()
+                    .map(|r| entry(r, mixes.by_path.get(&r.path).cloned().unwrap_or_default()))
+                    .collect(),
+                remaining: b.summary.remaining_entries,
+            })
+        }
         Ok(_) => Err("unexpected engine output".into()),
         Err(e) => Err(e.to_string()),
     }
@@ -275,6 +318,7 @@ pub fn translate_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Esc => Key::Esc,
+        KeyCode::Tab => Key::Tab,
         KeyCode::Char(c) => Key::Char(c),
         _ => return None,
     })
@@ -327,8 +371,26 @@ fn spawn_scan(engine: Arc<Engine>, scanner: Arc<dyn Scanner>, root: String) -> S
     }
 }
 
+/// Live rows kept per update; the screen never shows more.
+const LIVE_MAX: usize = 64;
+
 fn progress_of(j: &ScanJob) -> Progress {
+    // Rows before totals: the walker adds to the totals first, so the total read second covers
+    // every row.
+    let tops = j.progress.tops();
     let s = j.progress.snapshot();
+    let mut live: Vec<Live> = tops
+        .into_iter()
+        .map(|t| Live {
+            name: t.name,
+            is_dir: t.is_dir,
+            bytes: t.bytes,
+            done: t.done,
+        })
+        .collect();
+    live.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    let live_more = live.len().saturating_sub(LIVE_MAX);
+    live.truncate(LIVE_MAX);
     Progress {
         files: s.files,
         dirs: s.dirs,
@@ -337,6 +399,8 @@ fn progress_of(j: &ScanJob) -> Progress {
         elapsed_ms: j.started.elapsed().as_millis() as u64,
         threads: j.threads,
         expected_bytes: j.expected_bytes,
+        live,
+        live_more,
     }
 }
 
@@ -349,6 +413,8 @@ pub fn run(engine: Arc<Engine>, scanner: Arc<dyn Scanner>, root: String) -> Resu
     if !io::IsTerminal::is_terminal(&io::stdout()) || !io::IsTerminal::is_terminal(&io::stdin()) {
         return Err(RunError::NotATerminal);
     }
+    // Listings carry absolute paths; the root must too, or comparisons with it never match.
+    let root = dredge_core::util::absolutize(&root, &dredge_core::util::current_dir_string());
     let _panic_hook = install_panic_hook();
     let _restore = Restore;
     enable_raw_mode()?;
@@ -358,6 +424,7 @@ pub fn run(engine: Arc<Engine>, scanner: Arc<dyn Scanner>, root: String) -> Resu
     let size = terminal.size()?;
     let mut state = State::new(root.clone(), (size.width, size.height));
     let mut job: Option<ScanJob> = None;
+    let mut mixes = MixCache::default();
     let mut queue: VecDeque<Event> = VecDeque::new();
     queue.push_back(Event::Overview(load_overview(&engine, &root)));
     let mut dirty = true;
@@ -379,7 +446,9 @@ pub fn run(engine: Arc<Engine>, scanner: Arc<dyn Scanner>, root: String) -> Resu
                         quit = true;
                         break;
                     }
-                    Effect::Browse(p) => queue.push_back(Event::Browsed(load_browse(&engine, &p))),
+                    Effect::Browse(p) => {
+                        queue.push_back(Event::Browsed(load_browse(&engine, &mut mixes, &p)))
+                    }
                     Effect::Insights => want_insights = true,
                     Effect::CancelScan => {
                         // Dropping the job cancels it; a cancelled scan saves nothing.
@@ -535,6 +604,7 @@ mod tests {
             translate_key(KeyCode::Backspace, none),
             Some(Key::Backspace)
         );
+        assert_eq!(translate_key(KeyCode::Tab, none), Some(Key::Tab));
         assert_eq!(translate_key(KeyCode::F(1), none), None);
     }
 
@@ -547,7 +617,7 @@ mod tests {
         });
         let root = tmp.path().to_string_lossy().into_owned();
         assert_eq!(load_overview(&engine, &root), Ok(None));
-        assert!(load_browse(&engine, &root).is_err());
+        assert!(load_browse(&engine, &mut MixCache::default(), &root).is_err());
         assert!(load_insights(&engine, &root).is_err());
     }
 }

@@ -1,6 +1,6 @@
 # dredge.sh
 
-The dredge website is one terminal. Its header is the dithered category bar from `dredge bar` (hover a color to focus it, click to pin). Below it is a shell: `tutorial` walks from install to MCP, `demo` reads a folder in the browser, and `mcp`, `install`, `rules` and `help` print GitHub-style code blocks with copy buttons. `/#mcp`, `/#demo`, `/#install` and `/#tutorial` open the shell on that command.
+The dredge website is one terminal. Its header is a folder view like `dredge`'s: one row per folder, largest first, each bar colored by the kinds of data inside it. Below it is a shell: `tutorial` walks from install to MCP, `demo` reads a folder in the browser, and `mcp`, `install`, `rules` and `help` print GitHub-style code blocks with copy buttons. `/#mcp`, `/#demo`, `/#install` and `/#tutorial` open the shell on that command.
 
 Static HTML, CSS and JS. No framework, no dependencies, no analytics, no cookies.
 
@@ -26,7 +26,7 @@ Create a project with **Root Directory** `site`. `vercel.json` sets the build (`
 ## Files
 
 - `src/index.html`: the terminal frame plus a static boot screen (title, install, command list) that works without JS and is what crawlers read
-- `src/app.js`: `DotField` (a port of dredge-render's Bayer ramp), click ripples, code components (field, code block, tabs, copy), the shell and its commands
+- `src/app.js`: the folder rows (a port of the TUI's row bars), click ripples, code components (field, code block, tabs, copy), the shell and its commands
 - `src/demo.js`: the folder demo's reading and sorting, loaded on first use; mirrors `crates/dredge-core/src/categories.rs`
 - `og/og.html`: source for `src/og.png` (1200×630), rendered with headless Chrome (its Inter font lives in `og/fonts`, since the site itself is all JetBrains Mono):
   `chrome --headless --window-size=1200,630 --screenshot=src/og.png og/og.html`

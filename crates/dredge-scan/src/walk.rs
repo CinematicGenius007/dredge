@@ -7,6 +7,7 @@ use dredge_core::model::{FLAG_CLOUD, FLAG_LOSSY, FLAG_MOUNT};
 use dredge_core::util::{strip_verbatim, CASE_INSENSITIVE_DEFAULT};
 use dredge_core::{
     Error, ErrorCategory, Index, IndexBuilder, Kind, MetaInit, ScanOptions, ScanProgress, Scanner,
+    TopInit,
 };
 
 use crate::platform::{self, DirErr, PlatformCtx};
@@ -53,7 +54,7 @@ impl Scanner for WalkScanner {
             .num_threads(threads)
             .build()
             .map_err(|e| Error::ScanFailed(format!("could not start thread pool: {e}")))?;
-        pool.scope(|s| scan_dir(s, &ctx, root.to_path_buf(), 0));
+        pool.scope(|s| scan_dir(s, &ctx, root.to_path_buf(), 0, None));
         if progress.cancelled() {
             return Err(Error::ScanFailed("cancelled".into()));
         }
@@ -80,6 +81,8 @@ fn scan_dir<'scope>(
     ctx: &'scope Ctx<'scope>,
     path: PathBuf,
     id: u32,
+    // Which child of the root this folder is under; `None` for the root itself.
+    top: Option<usize>,
 ) {
     if ctx.progress.cancelled() {
         return;
@@ -89,7 +92,8 @@ fn scan_dir<'scope>(
     let mut entries = Vec::new();
     let res = platform::read_dir(&path, &ctx.pctx, &mut entries);
 
-    let mut subdirs: Vec<(u32, String)> = Vec::new();
+    let mut subdirs: Vec<(u32, String, Option<usize>)> = Vec::new();
+    let mut tops: Vec<TopInit> = Vec::new();
     let mut files = 0u64;
     let mut bytes = 0u64;
     {
@@ -115,9 +119,22 @@ fn scan_dir<'scope>(
                 files += 1;
             }
             let name = enter.then(|| e.name.clone());
+            // At the root, each entry starts a live row a frontend can show while the scan runs.
+            let child_top = match top {
+                Some(t) => Some(t),
+                None => {
+                    tops.push(TopInit {
+                        name: e.name.clone(),
+                        is_dir,
+                        bytes: e.allocated,
+                        open: enter,
+                    });
+                    Some(tops.len() - 1)
+                }
+            };
             let cid = b.add(id, e);
             if let Some(n) = name {
-                subdirs.push((cid, n));
+                subdirs.push((cid, n, child_top));
             }
         }
     }
@@ -125,10 +142,14 @@ fn scan_dir<'scope>(
     ctx.progress
         .allocated_bytes
         .fetch_add(bytes, Ordering::Relaxed);
+    match top {
+        Some(t) => ctx.progress.top_listed(t, bytes, subdirs.len() as u64),
+        None => ctx.progress.set_tops(tops),
+    }
 
-    for (cid, name) in subdirs {
+    for (cid, name, t) in subdirs {
         let p = path.join(&name);
-        scope.spawn(move |s| scan_dir(s, ctx, p, cid));
+        scope.spawn(move |s| scan_dir(s, ctx, p, cid, t));
     }
 }
 
@@ -144,3 +165,33 @@ pub fn default_threads() -> usize {
 }
 
 const MACOS_THREAD_CAP: usize = 4;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_tops_add_up_and_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        std::fs::write(root.join("a/b/c/big"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(root.join("a/x"), b"x").unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::write(root.join("loose"), vec![2u8; 8 * 1024]).unwrap();
+
+        let progress = ScanProgress::default();
+        let opts = ScanOptions { threads: Some(2) };
+        WalkScanner.scan(root, &opts, &progress).unwrap();
+
+        let mut tops = progress.tops();
+        tops.sort_by(|x, y| x.name.cmp(&y.name));
+        let names: Vec<_> = tops.iter().map(|t| (t.name.as_str(), t.is_dir)).collect();
+        assert_eq!(names, [("a", true), ("empty", true), ("loose", false)]);
+        assert!(tops.iter().all(|t| t.done), "{tops:?}");
+        // Every entry under the root is in exactly one top.
+        let sum: u64 = tops.iter().map(|t| t.bytes).sum();
+        assert_eq!(sum, progress.snapshot().allocated_bytes);
+        assert!(tops[0].bytes > tops[2].bytes);
+    }
+}

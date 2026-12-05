@@ -69,9 +69,10 @@ Deliver:
 Done when: `dredge categories ~ --pretty` and the MCP tool return identical JSON, category sums
 reconcile to the snapshot root total, and every rule has a source comment and a test.
 
-## Phase 2: dithered bar (`dredge bar`) - done
+## Phase 2: dithered bar (`dredge bar`) - done, later removed
 
-Shipped. Goldens are plain string files under `crates/dredge-render/tests/golden/` instead of
+Shipped, then removed by RFC 0004: the dithered bar showed proportions but not where the space
+was, and the TUI's rows now carry the kind colors. Kept here as history. Goldens are plain string files under `crates/dredge-render/tests/golden/` instead of
 `insta` (no new dependency).
 
 Goal: the stippled, per-category stacked bar from the reference screenshot, as plain terminal

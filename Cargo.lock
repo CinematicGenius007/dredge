@@ -462,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-core"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "jiff",
@@ -494,7 +494,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-mcp"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dredge-core",
  "dredge-scan",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-render"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dredge-core",
  "tempfile",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-scan"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "dredge-core",
  "libc",
@@ -525,7 +525,7 @@ dependencies = [
 
 [[package]]
 name = "dredge-tui"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "dredge-core",

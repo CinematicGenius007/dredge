@@ -8,13 +8,13 @@ generated from the same Rust types the commands return. This file is the human g
 - When stdout is not a terminal, or with `--json` or `--pretty`, stdout is **exactly one JSON
   document**. On a terminal, data commands print a human view instead ([UX.md](UX.md), RFC 0003);
   it is not a contract and must not be parsed. Diagnostics and progress go to stderr.
-  Exception: `dredge bar` and `dredge tui` are presentation commands. They print text,
-  not an envelope, have no schema, and report errors on stderr with a nonzero exit. They never
-  pass file-derived text (paths, labels, suggested commands) to the terminal raw: every control
+  Exception: `dredge tui` is a presentation command. It draws on the terminal, has no
+  envelope or schema, and reports errors on stderr with a nonzero exit. It never passes
+  file-derived text (paths, labels, suggested commands) to the terminal raw: every control
   character (Unicode `Cc`, U+2028/2029, bidi controls U+202A-202E and U+2066-2069) is shown as a
-  visible escape such as `\u{1b}`, so the only escape bytes in their output are the renderer's
-  own color sequences, and none at all with `--color never`. The TUI copies a suggested command
-  verbatim, but refuses to copy one that contains control characters.
+  visible escape such as `\u{1b}`. The human view of data commands follows the same rule. The
+  TUI copies a suggested command verbatim, but refuses to copy one that contains control
+  characters.
 - Compact by default; `--pretty` indents. MCP tools always return compact JSON.
 - Nonzero exit on failure, and stdout then carries a `kind: "error"` document (in the human
   view, `✗` and a fix on stderr).

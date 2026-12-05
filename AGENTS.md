@@ -22,7 +22,7 @@ and Linux.
 - `crates/dredge-core`: index model and builder, snapshots and store, queries, output types,
   `Engine`. No filesystem walking, no platform-specific code, `#![forbid(unsafe_code)]`.
 - `crates/dredge-scan`: scanner backends. All platform code lives in `src/platform/`.
-- `crates/dredge-render`: pure terminal rendering for `dredge bar` and the human view of every
+- `crates/dredge-render`: pure terminal rendering: the human view of every
   command (`human.rs`, strings in, strings out). No I/O,
   no terminal queries, no async, `#![forbid(unsafe_code)]`; depends on `dredge-core` output types only.
 - `crates/dredge-tui`: `dredge tui`, a `ratatui` front end. `state.rs` is a pure
@@ -43,9 +43,8 @@ and Linux.
   differ, the logic is in the wrong place.
 - "stdout is one JSON document" applies to data commands whenever stdout is not a terminal, or with
   `--json`/`--pretty`. On a terminal they print the human view, which follows docs/UX.md and is
-  checked by `crates/dredge-render/tests/human_every_command.rs`. Never parse it. `dredge bar` and `dredge tui` are
-  presentation commands: they print text for humans, never emit escape codes unless the output is a
-  terminal or `--color always`, and still send errors to stderr with a nonzero exit. `dredge tui`
+  checked by `crates/dredge-render/tests/human_every_command.rs`. Never parse it. `dredge tui` is a
+  presentation command: it draws for humans, and still sends errors to stderr with a nonzero exit. `dredge tui`
   draws only on a terminal and refuses to start when stdout is not one.
 - Output is compact by default: sorted by size, `limit` defaults to 10, one envelope shape
   (`schema_version`, `kind`, `snapshot`, `records`, `summary`). Changing a field is a
@@ -77,7 +76,7 @@ and Linux.
 
 ## Scope and phases
 
-Phases and their contents are in `docs/ROADMAP.md`. `dredge bar` (phase 2, `dredge-render`) and
-`dredge tui` (phase 3, `dredge-tui`, feature-gated in `dredge-cli`) are done.
+Phases and their contents are in `docs/ROADMAP.md`. `dredge tui` (phase 3, `dredge-tui`, feature-gated in
+`dredge-cli`) is done; RFC 0004 made it folder-first and removed `dredge bar`.
 
 Out of scope for now: deleting or moving files, an NTFS MFT backend, HTML reports, a GUI.

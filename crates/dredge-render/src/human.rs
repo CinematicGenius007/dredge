@@ -15,7 +15,7 @@ use dredge_core::output::{
 use dredge_core::util::human_bytes;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use crate::{color, params, render_bar, sanitize, Caps, ColorTier, Glyphs, Ink, Line, Segment};
+use crate::{ink_sgr, sanitize, Caps, ColorTier, Glyphs, Ink, Line};
 
 /// What the terminal supports and how wide it is.
 #[derive(Clone, Debug)]
@@ -81,7 +81,7 @@ fn sgr(tier: ColorTier, tone: Tone) -> Option<String> {
         Tone::Amber => rgb(229, 165, 10, "33"),
         Tone::Red => rgb(229, 72, 77, "31"),
         Tone::Hint => rgb(234, 88, 12, "91"),
-        Tone::Ink(ink) => params(color(tier, ink, false), false),
+        Tone::Ink(ink) => return ink_sgr(tier, ink),
     })
 }
 
@@ -1180,17 +1180,6 @@ fn categories(e: &CategoriesOut, st: &Style) -> Vec<Line> {
             plural(s.categories as u64, "category", "categories")
         ),
     );
-    p.blank();
-    let segments: Vec<Segment> = e
-        .records
-        .iter()
-        .filter(|r| r.allocated_bytes > 0)
-        .map(Segment::from_record)
-        .collect();
-    let bar_w = st.width.saturating_sub(2 * INDENT.len()).clamp(10, 100);
-    for l in render_bar(&segments, bar_w, None, st.caps) {
-        p.lines.push(Line(format!("{INDENT}{}", l.0)));
-    }
     p.blank();
     let rows: Vec<Row> = e
         .records

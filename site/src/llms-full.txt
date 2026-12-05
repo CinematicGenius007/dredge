@@ -76,14 +76,14 @@ Points at space the owning tool re-creates: `node_modules` beside a lockfile, np
 
 Hints need at least 100 MiB.
 
-### 4. See it at a glance
+### 4. Walk it
 
 ```sh
-dredge bar ~ --focus developer
+dredge        # the current folder
 dredge tui ~
 ```
 
-`bar` draws space by category (Apps, Developer, Photos, Movies, Documents, Music, System, Caches, Trash, Other, Free) in braille dots, dithered on the terminal's own background. `tui` is the interactive version.
+`dredge` with no command opens the browser on the current folder, scanning it first when there is no snapshot. Each row is a folder, largest first: size, share, and a bar whose length is its share and whose colors are the kinds of data inside it (Apps, Developer, Photos, Movies, Documents, Music, System, Caches, Trash, Other). `Enter` opens a folder, `Esc` goes back, `Tab` lists the kinds with their largest paths, `i` shows cleanup hints, `?` lists the keys.
 
 ### 5. Hand it to your agent
 

@@ -20,5 +20,5 @@ pub use engine::{Engine, EngineConfig, Forget, Query};
 pub use error::Error;
 pub use model::{Index, IndexMeta, Kind, RawEntry, ScanErrors};
 pub use output::Output;
-pub use scanner::{ProgressSnapshot, ScanOptions, ScanProgress, Scanner};
+pub use scanner::{ProgressSnapshot, ScanOptions, ScanProgress, Scanner, TopInit, TopSnapshot};
 pub use store::{SnapshotFile, Store};

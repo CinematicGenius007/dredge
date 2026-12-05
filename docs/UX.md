@@ -20,8 +20,8 @@ Errors go to stderr in either mode, with a nonzero exit.
 3. **Paths are readable.** The parent is faint and the leaf is bright. The home directory is `~`.
    A long path is cut in the middle (`~/…/node_modules/`), never in the leaf. Folders end in `/`.
 4. **Color means one thing.** Orange `◆` is a cleanup hint (reclaimable space). Amber `!` is a
-   warning (stale data, unreadable folders). Red `✗` is an error, green `✓` a finished scan. Category colors appear only in
-   the bar. Nothing else is colored. With `NO_COLOR` or a dumb terminal, the glyphs still carry
+   warning (stale data, unreadable folders). Red `✗` is an error, green `✓` a finished scan. Each kind of data (developer,
+   photos, caches, …) has one fixed color, used only for that kind. Nothing else is colored. With `NO_COLOR` or a dumb terminal, the glyphs still carry
    the meaning.
 5. **Say how old the data is.** Every query footer gives the snapshot's age. Older than 7 days,
    it turns amber with `!`.
@@ -75,42 +75,53 @@ codes without color, a `Next` line is present, and errors carry a fix.
 | `detail` | `708.0 KiB · folder` | facts (path, modified, category, …) | `dredge browse <path>` |
 | `forget` | `1.8 KiB would be freed · 1 file · dry run, nothing removed` | files with reason | `dredge snapshots` |
 
-`bar`, `tui`, `schema`, `completions` and `mcp` are not data commands and keep their own output.
+`tui`, `schema`, `completions` and `mcp` are not data commands and keep their own output.
 
 A new data command adds a renderer, a row in this table, and a case in `human_every_command.rs`.
 
-## The TUI (`dredge tui`)
+## The TUI (`dredge` or `dredge tui`)
 
-The same rules, on one screen. Layout at 80x24, top to bottom:
+The same rules, on one screen, starting from a folder (RFC 0004). `dredge` with no command
+opens it on the current folder. Layout at 80x24, top to bottom:
 
-- **Header:** `dredge › <root>` on the left; on the right the volume label, file system and
+- **Header:** `dredge › <folder>` on the left; on the right the volume label, file system and
   `scanned X ago` (amber `! scanned N days ago` when stale), or `scanning · <progress>`.
-- **Totals:** `X used of T (P%) · F free`, or `X in this folder` when the root is not a volume.
-- **Bar:** space by category, drawn in braille dots (2x4 per cell) in each category's ink on the
-  terminal's own background, sparse at the top and solid at the bottom; the focused category is
-  densest. No icon font or Nerd Font is needed. A pointer under the bar (`└ Developer 12.3 GiB` or `… ┘`) names
-  the focused segment, and a legend follows.
-- **Inside <category>:** the focused category's largest paths, numbered, each with a mini bar,
-  size, path, and `◆ reclaimable` when a hint covers it.
-- **Cleanup hints:** up to five, path first and the reason faint, with `c copy the first` and
-  `i all N` on the right. On a short terminal this collapses to one line.
+- **Lead:** `<size> · N items, largest first`, with `F free of T` on the right at the scan root
+  when it is a volume. While filtering: `k of n match "x"`.
+- **Key:** one line naming the colors on screen, largest first: `█ developer   █ other`.
+- **Rows:** one per child, largest first. Size, share of this folder, a 24-cell bar, name.
+  The bar's length is the share; its cells are colored by the kinds of data inside the child,
+  in proportion, on a faint `─` track. Partial cells use eighth blocks, so a small child still
+  shows a sliver. Folders end in `/`; files and empty folders are faint. Under 60 columns the bar
+  narrows, and it is dropped before the name is cut. A `../` row leads back up.
+- **Hint:** the largest cleanup hint inside this folder, `◆ <size> reclaimable in <path>`,
+  with `N here · i all` on the right: the hints in this folder, and the key that lists all of them. Hidden on terminals shorter than 14 rows.
 - **Footer:** the keys that work on this screen; `? help  q quit` is always kept.
 
+`Tab` shows space by kind instead: each kind with its share, then its largest paths;
+`Enter` on a path opens its folder with the path selected. `i` lists every cleanup hint with its
+command, which `y` copies and dredge never runs.
+
+With no snapshot the TUI scans the root first.
 The scan screen is honest about what it knows: bytes read so far, files, folders, elapsed time
 and rate, unreadable folders in amber, and a percentage only when the volume's used space gives a
 real denominator (capped at 99%, labelled "measured against the volume's used space"). Otherwise it
-says that a folder's size is known only once it has been read. While a scan runs, the previous
-snapshot stays in use.
+says that a folder's size is known only once it has been read. Below that, the root's children
+fill in as they are read, largest first, with their size and share so far. A row still being read
+is dim and ends in `…`; once every folder under it is listed its size is final. Their bars stay
+grey, because kinds are only known when the scan finishes, and `Enter` waits for it too. While a
+scan runs, the previous snapshot stays in use.
 
 | Key | Action |
 | :- | :- |
-| arrows or `h` `j` `k` `l` | move category focus; in lists, move the selection |
-| `Enter` | open: category, then its largest paths, then folders |
-| `Esc` or `Backspace` | up one level; during a scan, cancel it (the last snapshot is unchanged) |
-| `c` | copy the top cleanup hint's command (OSC 52); never run |
+| `↑` `↓` or `j` `k` | move; `PgUp` `PgDn` `Home` `End` jump |
+| `Enter`, `→` or `l` | open a folder, or show a path in its folder |
+| `←`, `h`, `Backspace` or `Esc` | back up one folder; `Esc` clears a filter first, and at the root cancels a scan |
+| `/` | filter this folder by name |
+| `~` | back to the root |
+| `Tab` | space by kind |
 | `i` | all cleanup hints |
-| `y` | copy the selected hint's command |
-| `/` `g` | filter, jump to a path |
+| `y` | copy the selected path or hint command (OSC 52); never run |
 | `r` | rescan in the background at low priority |
 | `?` | help |
 | `q` or `Ctrl-C` | quit |
