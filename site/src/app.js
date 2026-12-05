@@ -1,4 +1,4 @@
-// dredge.sh is one terminal. This file is the shell: the dot bar in its header, the theme
+// dredge.sh is one terminal. This file is the shell: the folder rows in its header, the theme
 // picker, command cards, the tutorial, the commands, and the folder demo's output (the reading
 // lives in demo.js, loaded on first use). No dependencies, no network. The one thing it stores
 // is the theme you pick.
@@ -11,36 +11,9 @@ const MCP_ADD = "claude mcp add dredge --scope user -- dredge mcp";
 const GiB = 1024 ** 3;
 
 // ------------------------------------------------------------------------------------------
-// Dither primitives, ported from dredge-render (Bayer matrix, density ramp, column widths).
-
-const BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
-// Category inks come from the theme (--c-<key> in styles.css); these are only a fallback.
-const INK = {
-  apps: "#78A9F0", developer: "#9BCB7A", photos: "#EE8DC0", movies: "#B39DF3", documents: "#6CCFC6",
-  music: "#E6C46A", system: "#6E6F6B", caches: "#F29E5C", trash: "#F07178", other: "#6E6F6B", free: "#3A3D41",
-};
-function readInk() {
-  const cs = getComputedStyle(document.documentElement);
-  for (const k of Object.keys(INK)) { const v = cs.getPropertyValue(`--c-${k}`).trim(); if (v) INK[k] = v; }
-}
-readInk();
-const LABEL = {
-  apps: "Apps", developer: "Developer", photos: "Photos", movies: "Movies", documents: "Documents",
-  music: "Music", system: "System", caches: "Caches", trash: "Trash", other: "Other", free: "Free",
-};
-
-/** Cells per segment, proportional to bytes, summing to `width` (largest remainder). */
-function widths(bytes, width) {
-  const total = bytes.reduce((a, b) => a + b, 0);
-  if (!total || width <= 0) return bytes.map(() => 0);
-  const exact = bytes.map((b) => (b / total) * width);
-  const out = exact.map((e, i) => (bytes[i] > 0 ? Math.max(1, Math.floor(e)) : 0));
-  let left = width - out.reduce((a, b) => a + b, 0);
-  const order = exact.map((e, i) => [e - Math.floor(e), i]).sort((a, b) => b[0] - a[0]);
-  for (let k = 0; left > 0 && k < order.length * 4; k++) { const i = order[k % order.length][1]; if (bytes[i] > 0) { out[i]++; left--; } }
-  while (left < 0) { const i = out.indexOf(Math.max(...out)); out[i]--; left++; }
-  return out;
-}
+// Folder rows, as the TUI draws them (RFC 0004): size, share, a bar whose length is the share
+// and whose colors are the kinds of data inside, then the name. A key above names the colors.
+// Kind colors come from the theme (--c-<kind> in styles.css), so a theme change needs no redraw.
 
 function human(bytes) {
   const u = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -48,96 +21,37 @@ function human(bytes) {
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return i === 0 ? `${v} B` : `${v.toFixed(1)} ${u[i]}`;
 }
+const share = (f) => (f > 0 && f < 0.005 ? "<1%" : `${Math.round(f * 100)}%`);
+const byBytes = (mix) => Object.entries(mix).filter(([, b]) => b > 0).sort((a, b) => b[1] - a[1]);
 
-// A canvas of dots, one even dither per segment: the focused segment solid, the rest lighter. It is still until you point at it; a focus change starts at the pointer's
-// column and spreads outward quickly.
-class DotField {
-  static all = new Set();
-  static redrawAll() { for (const f of DotField.all) f.c.isConnected ? f.draw() : DotField.all.delete(f); }
-  constructor(canvas, { segments = [], pitch = 6, radius = 1.25, levels } = {}) {
-    this.c = canvas; this.ctx = canvas.getContext("2d");
-    this.pitch = pitch; this.radius = radius;
-    DotField.all.add(this);
-    this.levels = { focus: 16, other: 6, none: 12, free: 2, ...levels };
-    this.segments = segments; this.focus = null; this.cols = 0;
-    this.cur = new Float32Array(0); this.tgt = new Float32Array(0); this.start = new Float64Array(0); this.segAt = new Int16Array(0);
-    this.visible = true; this.raf = 0;
-    this.resize();
-    new ResizeObserver(() => this.resize()).observe(canvas);
-    new IntersectionObserver(([e]) => { this.visible = e.isIntersecting; if (this.visible) this.kick(); }).observe(canvas);
-  }
-  resize() {
-    const dpr = Math.min(devicePixelRatio || 1, 2);
-    const w = this.c.clientWidth, h = this.c.clientHeight;
-    if (!w || !h) return;
-    this.c.width = Math.round(w * dpr); this.c.height = Math.round(h * dpr);
-    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.cols = Math.floor(w / this.pitch); this.rows = Math.max(1, Math.floor(h / this.pitch));
-    this.ox = (w - this.cols * this.pitch) / 2 + this.pitch / 2;
-    this.oy = (h - this.rows * this.pitch) / 2 + this.pitch / 2;
-    this.cur = new Float32Array(this.cols); this.tgt = new Float32Array(this.cols); this.start = new Float64Array(this.cols);
-    this.layout(null);
-    this.cur.set(this.tgt);
-    this.draw();
-  }
-  setSegments(segments, fromCol = 0) { this.segments = segments; this.focus = null; this.layout(fromCol); }
-  layout(fromCol) {
-    const cells = widths(this.segments.map((s) => s.bytes), Math.floor(this.cols / 2));
-    this.cells = cells;
-    this.segAt = new Int16Array(this.cols).fill(-1);
-    let x = 0;
-    cells.forEach((n, i) => { for (let k = 0; k < n * 2 && x < this.cols; k++) this.segAt[x++] = i; });
-    this.retarget(fromCol);
-  }
-  level(i) {
-    if (i < 0 || this.segments[i]?.key === "free") return this.levels.free;
-    if (this.focus == null) return this.levels.none;
-    return i === this.focus ? this.levels.focus : this.levels.other;
-  }
-  retarget(fromCol) {
-    const now = performance.now();
-    for (let x = 0; x < this.cols; x++) {
-      this.tgt[x] = this.level(this.segAt[x]);
-      this.start[x] = fromCol == null || REDUCED ? now : now + Math.abs(x - fromCol) * 1.5;
-    }
-    if (REDUCED) this.cur.set(this.tgt);
-    this.kick();
-  }
-  setFocus(i, fromCol) { if (i !== this.focus) { this.focus = i; this.retarget(fromCol ?? null); } }
-  centerOf(i) { let c = 0; for (let k = 0; k < i; k++) c += this.cells[k] * 2; return c + this.cells[i]; }
-  hit(clientX) {
-    const r = this.c.getBoundingClientRect();
-    const col = Math.max(0, Math.min(this.cols - 1, Math.floor((clientX - r.left - this.ox + this.pitch / 2) / this.pitch)));
-    return { col, seg: this.segAt[col] };
-  }
-  kick() { if (!this.raf && this.visible) this.raf = requestAnimationFrame((t) => this.frame(t)); }
-  frame(t) {
-    this.raf = 0;
-    let moving = false;
-    for (let x = 0; x < this.cols; x++) {
-      if (t < this.start[x]) { moving = true; continue; }
-      const d = this.tgt[x] - this.cur[x];
-      if (Math.abs(d) > 0.02) { this.cur[x] += d * 0.3; moving = true; } else this.cur[x] = this.tgt[x];
-    }
-    this.draw();
-    if (moving && this.visible) this.raf = requestAnimationFrame((tt) => this.frame(tt));
-  }
-  draw() {
-    const { ctx, cols, rows, pitch, radius, ox, oy } = this;
-    ctx.clearRect(0, 0, this.c.width, this.c.height);
-    let color = null;
-    for (let x = 0; x < cols; x++) {
-      const s = this.segAt[x];
-      const c = s < 0 ? INK.free : INK[this.segments[s].key] || INK.other;
-      if (c !== color) { if (color) ctx.fill(); ctx.fillStyle = color = c; ctx.beginPath(); }
-      const lvl = this.cur[x];
-      for (let y = 0; y < rows; y++) {
-        const d = lvl;
-        if (BAYER[y & 3][x & 3] < d) { const px = ox + x * pitch, py = oy + y * pitch; ctx.moveTo(px + radius, py); ctx.arc(px, py, radius, 0, 6.2832); }
-      }
-    }
-    if (color) ctx.fill();
-  }
+/** Bytes by kind across rows, largest first. */
+function kindsIn(rows) {
+  const t = {};
+  for (const r of rows) for (const [k, b] of Object.entries(r.mix)) t[k] = (t[k] || 0) + b;
+  return byBytes(t);
+}
+const keyHtml = (rows) => `<p class="rows-key">${kindsIn(rows).map(([k]) => `<span class="ink-${k}"><i></i>${k}</span>`).join("")}</p>`;
+function barHtml(mix, frac) {
+  const parts = byBytes(mix), total = parts.reduce((a, [, b]) => a + b, 0) || 1;
+  const w = frac > 0 ? Math.max(frac * 100, 1.5) : 0;
+  return `<span class="rb" aria-hidden="true"><span class="rf" style="width:${w.toFixed(2)}%">${
+    parts.map(([k, b]) => `<i class="ink-${k}" style="flex-grow:${(b / total).toFixed(4)}"></i>`).join("")}</span></span>`;
+}
+/** What a row holds, for the line under the rows: `developer 82% · other 10%`. */
+const mixText = (r) => byBytes(r.mix).slice(0, 3).map(([k, b]) => `${k} ${share(b / (r.bytes || 1))}`).join(" · ");
+function rowsHtml(rows, total) {
+  return `<ol class="rows">${rows.map((r, i) =>
+    `<li class="row" tabindex="0" data-i="${i}"><span class="sz">${esc(human(r.bytes))}</span><span class="pc">${share(r.bytes / total)}</span>${
+      barHtml(r.mix, r.bytes / total)}<span class="nm${r.loose ? " f" : ""}">${esc(r.name)}</span></li>`).join("")}</ol>`;
+}
+/** Shows what the pointed-at row holds in `note`, and the idle text when nothing is. */
+function hoverRows(el, rows, note, idle) {
+  const show = (li) => { note.innerHTML = li ? `${sp("b", rows[li.dataset.i].name)} ${sp("f", mixText(rows[li.dataset.i]))}` : idle; };
+  el.addEventListener("pointerover", (e) => show(e.target.closest(".row")));
+  el.addEventListener("focusin", (e) => show(e.target.closest(".row")));
+  el.addEventListener("pointerleave", () => show(null));
+  el.addEventListener("focusout", () => show(null));
+  show(null);
 }
 
 // ------------------------------------------------------------------------------------------
@@ -392,8 +306,6 @@ const theme = (() => {
   function apply(id) {
     const t = resolve(id);
     if (root.dataset.theme !== t) root.dataset.theme = t;
-    readInk();
-    DotField.redrawAll();
     meta?.setAttribute("content", getComputedStyle(root).getPropertyValue("--bg").trim());
   }
   function set(id) {
@@ -457,72 +369,38 @@ const theme = (() => {
 })();
 
 // ------------------------------------------------------------------------------------------
-// HUD: the bar in the terminal's header. Hover a color to focus it, click to pin it.
+// HUD: a folder in the terminal's header, as `dredge` opens it. Point at a row to see what is
+// inside it.
 
-const SAMPLE = [
-  { key: "developer", gib: 152.8, note: "node_modules, target/, .venv, DerivedData" },
-  { key: "photos", gib: 88.4, note: "a Photos library, RAW and HEIC" },
-  { key: "movies", gib: 61.2, note: "screen recordings and exports" },
-  { key: "other", gib: 54.6, note: "everything without a clearer home" },
-  { key: "apps", gib: 41.7, note: "~/Applications and .app bundles" },
-  { key: "documents", gib: 23.9, note: "PDFs, docs, notes" },
-  { key: "caches", gib: 19.6, note: "~/Library/Caches · ◆ apps re-create it" },
-  { key: "music", gib: 9.3, note: "a music library" },
-  { key: "trash", gib: 4.1, note: "◆ already thrown away" },
-].map((s) => ({ ...s, bytes: s.gib * GiB }));
+const G = (o) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v * GiB]));
+const HOME = {
+  bytes: 455.6 * GiB, items: 14,
+  rows: [
+    ["Projects/", 148.2, { developer: 121.6, other: 14.3, documents: 7.1, photos: 5.2 }],
+    ["Pictures/", 96.4, { photos: 88.4, other: 8.0 }],
+    ["Library/", 71.9, { caches: 19.6, developer: 18.4, apps: 12.2, music: 9.3, other: 12.4 }],
+    ["Movies/", 52.3, { movies: 49.1, other: 3.2 }],
+    ["Downloads/", 31.0, { apps: 11.8, documents: 8.4, movies: 6.1, other: 4.7 }],
+    ["Documents/", 22.7, { documents: 16.8, photos: 3.9, other: 2.0 }],
+    ["Music/", 14.8, { music: 14.8 }],
+    [".Trash/", 4.1, { trash: 4.1 }],
+  ].map(([name, gib, mix]) => ({ name, bytes: gib * GiB, mix: G(mix) })),
+};
 
 const hud = (() => {
-  const canvas = document.getElementById("hud-bar");
-  const legend = document.getElementById("legend");
-  const pointer = document.getElementById("pointer");
-  const name = pointer.querySelector(".seg-name"), size = pointer.querySelector(".seg-size"), note = pointer.querySelector(".seg-note");
-  const field = new DotField(canvas, { segments: SAMPLE, pitch: 6, radius: 1.3 });
-  let segs = SAMPLE, root = "~/", idle = "a sample home folder · hover a color", pinned = null, chips = [];
+  const el = document.getElementById("hud-rows"), lead = document.getElementById("hud-lead");
+  const rootEl = document.getElementById("hud-root"), note = document.getElementById("hud-note");
+  function load(rows, total, rootName, items, idle) {
+    rootEl.textContent = rootName;
+    lead.textContent = `${human(total)} · ${items} items, largest first`;
+    const top = rows.slice(0, 4);
+    el.innerHTML = keyHtml(top) + rowsHtml(top, total);
+    hoverRows(el, top, note, sp("f", idle));
+  }
+  load(HOME.rows, HOME.bytes, "~/", HOME.items, "a sample home folder · point at a row");
 
-  function load(list, rootName, idleNote) {
-    segs = list; root = rootName; idle = idleNote; pinned = null;
-    field.setSegments(list, 0);
-    legend.innerHTML = "";
-    chips = list.map((s, i) => {
-      const li = document.createElement("li"), b = document.createElement("button");
-      b.type = "button"; b.className = `ink-${s.key}`;
-      b.setAttribute("aria-pressed", "false");
-      b.innerHTML = `<i></i>${esc(LABEL[s.key])} <span class="d">${esc(human(s.bytes).replace(" GiB", ""))}</span>`;
-      b.addEventListener("mouseenter", () => show(i));
-      b.addEventListener("focus", () => show(i));
-      b.addEventListener("mouseleave", () => show(pinned));
-      b.addEventListener("blur", () => show(pinned));
-      b.addEventListener("click", () => pin(i));
-      li.append(b); legend.append(li);
-      return b;
-    });
-    show(null);
-  }
-  function show(i, col) {
-    field.setFocus(i, col ?? (i == null ? null : field.centerOf(i)));
-    chips.forEach((c, k) => c.classList.toggle("focus", k === i));
-    const total = segs.reduce((a, s) => a + s.bytes, 0);
-    if (i == null) { name.textContent = root; name.style.color = ""; size.textContent = human(total); note.textContent = idle; return; }
-    const s = segs[i];
-    name.textContent = LABEL[s.key]; name.style.color = `var(--c-${s.key})`;
-    size.textContent = `${human(s.bytes)} · ${Math.round((s.bytes / total) * 100)}%`;
-    note.textContent = (s.note ? s.note + " · " : "") + (pinned === i ? `pinned · dredge bar ${root} --focus ${s.key}` : "click to pin");
-  }
-  function pin(i, col) {
-    pinned = pinned === i ? null : i;
-    chips.forEach((c, k) => c.setAttribute("aria-pressed", String(k === pinned)));
-    show(pinned ?? i, col);
-  }
-  canvas.addEventListener("pointermove", (e) => { const { seg, col } = field.hit(e.clientX); if (seg >= 0) show(seg, col); });
-  canvas.addEventListener("pointerleave", () => show(pinned));
-  canvas.addEventListener("click", (e) => {
-    const { seg, col } = field.hit(e.clientX);
-    if (seg >= 0) pin(seg, col);
-  });
-  load(SAMPLE, "~/", "a sample home folder · hover a color");
-
-  // The bar folds away from the title bar button, and by itself after the first command,
-  // unless you opened or closed it yourself.
+  // The rows fold away from the title bar button, and by themselves after the first command,
+  // unless you opened or closed them yourself.
   const term = document.getElementById("term"), btn = document.getElementById("hud-btn");
   let chosen = false;
   const fold = (off) => { term.classList.toggle("hud-off", off); btn.setAttribute("aria-expanded", String(!off)); };
@@ -673,18 +551,19 @@ const STEPS = [
     },
   },
   {
-    cmd: "dredge bar ~ --focus developer", title: "See it at a glance",
-    about: "bar draws space by category in braille dots, on your terminal's own background. It is the bar this page opens with (the bar button brings it back); dredge tui is the interactive version.",
+    cmd: "dredge", title: "Walk it with the keys",
+    about: "dredge on its own opens the folder you are in, largest first. Each bar's length is the folder's share; its colors are what kind of data is inside. Enter opens, Esc goes back, Tab groups by kind.",
     async run() {
-      const c = document.createElement("canvas"); c.className = "bar";
-      o.html("").append(c);
-      const f = new DotField(c, { segments: SAMPLE, pitch: 5, radius: 1.05 });
-      f.setFocus(0, 0);
-      await o.wait(120);
+      const blk = o.html(`<p class="line"><b>dredge</b> ${sp("d", "›")} <b>~/</b>  ${sp("f", "scanned 2 min ago")}</p>` +
+        `<p class="line"><b>${human(HOME.bytes)}</b>${sp("f", ` · ${HOME.items} items, largest first`)}</p>` +
+        keyHtml(HOME.rows) + rowsHtml(HOME.rows, HOME.bytes) +
+        `<p class="line rows-note"></p>`);
+      hoverRows(blk.querySelector(".rows"), HOME.rows, blk.querySelector(".rows-note"),
+        `${sp("h", "◆")} <b>18.4 GiB</b> ${sp("f", "reclaimable in")} Library/Developer/Xcode/DerivedData/  ${sp("f", "· i all 27")}`);
+      await o.wait(60);
       await o.lines([
-        `${sp("d", "└")} ${sp("ok b", "Developer")} 152.8 GiB · 34% of ~/`,
-        SAMPLE.map((s) => `<span class="dot ink-${s.key}">●</span> ${esc(LABEL[s.key])}`).join("  "),
-        "", next("dredge tui ~", "the same bar, interactive"),
+        `${sp("b", "↵")} ${sp("f", "open")}   ${sp("b", "←")} ${sp("f", "back")}   ${sp("b", "/")} ${sp("f", "filter")}   ${sp("b", "tab")} ${sp("f", "kinds")}   ${sp("b", "i")} ${sp("f", "insights")}   ${sp("b", "?")} ${sp("f", "help")}   ${sp("b", "q")} ${sp("f", "quit")}`,
+        "", sp("f", "With no snapshot yet, dredge scans the folder first. It never deletes anything."),
       ]);
     },
   },
@@ -908,8 +787,7 @@ const demo = (() => {
 
   function prompt() {
     o.line(sp("f", "Pick a folder, or drag one onto this terminal. The browser reads names and sizes here; nothing is uploaded."));
-    const zone = o.html(`<div class="drop" role="button" tabindex="0" aria-label="Choose a folder"><canvas aria-hidden="true"></canvas><p><b>Drop a folder here</b><br><span class="f">or click to choose one · try ~/Downloads or a project</span></p></div>`).firstChild;
-    new DotField(zone.querySelector("canvas"), { segments: [{ key: "other", bytes: 1 }], pitch: 7, radius: 1.3, levels: { none: 3 } });
+    const zone = o.html(`<div class="drop" role="button" tabindex="0" aria-label="Choose a folder"><p><b>Drop a folder here</b><br><span class="f">or click to choose one · try ~/Downloads or a project</span></p></div>`).firstChild;
     zone.addEventListener("click", () => pick.click());
     zone.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick.click(); } });
     load();
@@ -945,27 +823,13 @@ const demo = (() => {
     const total = r.bytes || 1;
     o.line(`${sp("ok", "✓")} ${sp("b", human(r.bytes))} in ${sp("f", r.name + "/")} · ${r.files.toLocaleString()} files · ${r.folders.toLocaleString()} folders · ${secs.toFixed(1)}s · ${sp("f", "nothing uploaded")}`);
 
-    const blk = o.html(`<canvas class="bar" aria-hidden="true"></canvas><div class="cats"></div>`);
-    const f = new DotField(blk.querySelector("canvas"), { segments: r.cats, pitch: 5, radius: 1.05 });
-    const cats = blk.querySelector(".cats");
-    r.cats.forEach((s, i) => {
-      const b = document.createElement("button");
-      b.type = "button"; b.className = `ink-${s.key}`;
-      b.innerHTML = `<b>${esc(LABEL[s.key])}</b> ${esc(human(s.bytes))} <span class="d">${Math.round((s.bytes / total) * 100)}%</span>`;
-      const on = () => f.setFocus(i, f.centerOf(i)), off = () => f.setFocus(null);
-      b.addEventListener("mouseenter", on); b.addEventListener("focus", on);
-      b.addEventListener("mouseleave", off); b.addEventListener("blur", off);
-      cats.append(b);
-    });
-    hud.load(r.cats, r.name + "/", "your folder · hover a color");
-
     const shown = r.kids.slice(0, 8), more = r.kids.slice(8);
     o.line(`${sp("b", human(r.bytes))} in ${sp("f", r.name + "/")} · ${r.kids.length} items, largest first`);
-    o.html(`<pre class="grid-out">${[
-      GRID_HEAD,
-      ...shown.map((k) => `${pad(human(k.bytes), 10)}  ${pad(((k.bytes / total) * 100).toFixed(1), 5)}%  ${bar10(k.bytes / total)}${k.loose ? sp("f", k.name) : sp("f", r.name + "/") + esc(k.name)}`),
-      ...(more.length ? [sp("f", `+ ${more.length} more · ${human(more.reduce((a, k) => a + k.bytes, 0))}`)] : []),
-    ].join("\n")}</pre>`);
+    const blk = o.html(keyHtml(shown) + rowsHtml(shown, total) +
+      (more.length ? `<p class="line f">+ ${more.length} more · ${human(more.reduce((a, k) => a + k.bytes, 0))}</p>` : "") +
+      `<p class="line rows-note"></p>`);
+    hoverRows(blk.querySelector(".rows"), shown, blk.querySelector(".rows-note"), sp("f", "point at a row to see what is inside"));
+    hud.load(r.kids, total, r.name + "/", r.kids.length, "your folder · point at a row");
 
     if (r.hints.length) {
       const sum = r.hints.reduce((a, h) => a + h.bytes, 0);
