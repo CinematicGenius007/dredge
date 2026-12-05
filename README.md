@@ -50,7 +50,9 @@ procedure, MCP registration, and snapshot locations.
 
 ## Usage
 
-Queries read saved snapshots, so run `dredge scan` on a path first.
+Run `dredge` on its own to browse the current folder: it scans the folder the first time and
+then opens it, largest first. The commands below answer one question each and read saved
+snapshots, so run `dredge scan` on a path first.
 
 ```bash
 dredge scan ~/Downloads              # scan and save a snapshot
@@ -61,7 +63,6 @@ dredge types ~ --limit 10            # space by file extension
 dredge categories ~                  # space by kind: developer, caches, photos, ...
 dredge insights ~                    # regenerable space, with a command to review (never run)
 dredge detail ~/Library              # everything known about one path
-dredge bar ~ --focus developer       # dithered space-by-category bar (text, not JSON)
 dredge --json browse ~ | jq .        # JSON (the default when piped)
 dredge --pretty browse ~             # indented JSON
 ```
@@ -113,33 +114,48 @@ available over MCP.
 Global flags: `--json`, `--pretty`, `--verbose` (every extra field on each row), and `--data-dir <DIR>`.
 `dredge scan` also takes `--threads <N>` and `--quiet`.
 
-`dredge bar` prints a human-readable bar instead of JSON. It uses color on a terminal and plain
-text when piped or when `NO_COLOR` is set (`--color always|never` overrides, `--width N`):
+### Browsing (`dredge` or `dredge tui`)
+
+`dredge` with no command, on a terminal, opens an interactive browser on the current folder.
+`dredge tui [path]` opens it on another path; with no path it uses the first of
+`DREDGE_FOCUS_ROOTS`, else the current directory. With no snapshot yet it scans the path first, in
+the background at low priority. Its folders fill in largest first while the scan runs, and the
+browser opens when it finishes.
 
 ```
-$ dredge bar ~/proj --color never --width 40
-/home/me/proj  4.2 GiB
-#########################+++++++++++++++
-Developer  3.1 GiB  ######..
-Photos     1.1 GiB  ##......
+  dredge › ~/Development                         Data · apfs · scanned 2 h ago
+  316.1 GiB · 8 items, largest first
+  █ developer   █ other   █ photos   █ movies
+
+  ▌ 215.4 GiB   68%  ████████████████────────  nebula/
+     58.2 GiB   18%  ████────────────────────  scratch/
+     21.0 GiB    7%  ██──────────────────────  archive/
+
+  ◆ 41.8 GiB reclaimable in nebula/dredge/target/                     i all 12
+  ↵ open   ← back   / filter   tab kinds   i insights          ? help   q quit
 ```
 
-`dredge tui [path]` opens an interactive view of the same data (needs a terminal on stdout; with no
-path it uses the first of `DREDGE_FOCUS_ROOTS`, else the current directory). It never scans on its
-own: with no snapshot it offers `r`. It is a default cargo feature; build the CLI with
-`--no-default-features` to leave it out (`bar` and `mcp` stay).
+Each row is a folder: its size, its share of this folder, and a bar whose length is that share
+and whose colors are the kinds of data inside it (developer files, photos, caches, …). The line
+above the rows names the colors. With `NO_COLOR` each kind is drawn with its own character
+instead (`=` developer, `+` photos, `!` other, …).
 
 | Key | Action |
 |---|---|
-| arrows or `h` `j` `k` `l` | move category focus (in lists: move the selection) |
-| `Enter` | open: category, then its largest paths, then folders (`browse`) |
-| `Esc` or `Backspace` | up one level, then back to the categories |
-| `c` | copy the top cleanup hint's command to the clipboard (OSC 52); never run |
-| `i` | toggle cleanup insights with the suggested command |
-| `y` | copy the selected insight's command to the clipboard (OSC 52); never run |
-| `r` | rescan the root in the background at low priority; `Esc` cancels (nothing is saved) |
+| `↑` `↓` or `j` `k` | move; `PgUp` `PgDn` `Home` `End` jump |
+| `Enter`, `→` or `l` | open the folder |
+| `←`, `h`, `Backspace` or `Esc` | back up one folder (`Esc` clears a filter first) |
+| `/` | filter this folder by name |
+| `~` | back to the root |
+| `Tab` | space by kind, with the largest paths of each; `Enter` shows a path in its folder |
+| `i` | cleanup hints with the suggested command; `Enter` shows the path in its folder |
+| `y` | copy the selected path, or a hint's command, to the clipboard (OSC 52); never run |
+| `r` | rescan in the background at low priority; `Esc` at the root cancels (nothing is saved) |
 | `?` | help |
 | `q` or `Ctrl-C` | quit |
+
+The browser is a default cargo feature; build the CLI with `--no-default-features` to leave it
+out (`mcp` stays).
 
 Piped output (or `--json`) is one JSON document on stdout. Progress and error text go to stderr. A failed command
 exits nonzero and prints a document with `kind: "error"`. The shape of each document is in

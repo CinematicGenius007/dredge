@@ -23,7 +23,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 
 use crate::state::{
-    update, Cat, Effect, Entry, Event, Insight, Key, Listing, Overview, Progress, State,
+    update, Cat, Effect, Entry, Event, Insight, Key, Listing, Live, Overview, Progress, State,
     BROWSE_LIMIT,
 };
 use crate::view::{draw, Theme};
@@ -39,7 +39,7 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             RunError::NotATerminal => {
-                f.write_str("`dredge tui` needs a terminal on stdin and stdout; use `dredge bar` or the JSON commands in scripts")
+                f.write_str("`dredge tui` needs a terminal on stdin and stdout; use the JSON commands in scripts")
             }
             RunError::Io(e) => write!(f, "terminal error: {e}"),
         }
@@ -120,7 +120,7 @@ fn volume_of(engine: &Engine, root: &str) -> Option<Volume> {
         })
 }
 
-fn entry(r: &EntryRecord) -> Entry {
+fn entry(r: &EntryRecord, mix: Vec<(Ink, u64)>) -> Entry {
     Entry {
         name: r.name.clone(),
         path: r.path.clone(),
@@ -128,6 +128,7 @@ fn entry(r: &EntryRecord) -> Entry {
         bytes: r.allocated_bytes,
         human: r.human.clone(),
         pct_of_parent: r.pct_of_parent,
+        mix,
     }
 }
 
@@ -137,12 +138,32 @@ pub fn load_browse(engine: &Engine, path: &str) -> Result<Listing, String> {
         limit: Some(BROWSE_LIMIT),
     };
     match engine.try_run(&q) {
-        Ok(Output::Browse(b)) => Ok(Listing {
-            path: b.summary.path.clone(),
-            human: b.summary.human.clone(),
-            entries: b.records.iter().map(entry).collect(),
-            remaining: b.summary.remaining_entries,
-        }),
+        Ok(Output::Browse(b)) => {
+            // What each row holds by kind, for its bar. A failure here only loses the colors.
+            let paths: Vec<String> = b.records.iter().map(|r| r.path.clone()).collect();
+            let mut mixes = engine
+                .mix_within(&b.summary.path, &paths)
+                .unwrap_or_default()
+                .into_iter();
+            Ok(Listing {
+                path: b.summary.path.clone(),
+                human: b.summary.human.clone(),
+                entries: b
+                    .records
+                    .iter()
+                    .map(|r| {
+                        let mix = mixes.next().unwrap_or_default();
+                        entry(
+                            r,
+                            mix.into_iter()
+                                .map(|(c, n)| (Ink::from_category(c), n))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                remaining: b.summary.remaining_entries,
+            })
+        }
         Ok(_) => Err("unexpected engine output".into()),
         Err(e) => Err(e.to_string()),
     }
@@ -275,6 +296,7 @@ pub fn translate_key(code: KeyCode, mods: KeyModifiers) -> Option<Key> {
         KeyCode::Enter => Key::Enter,
         KeyCode::Backspace => Key::Backspace,
         KeyCode::Esc => Key::Esc,
+        KeyCode::Tab => Key::Tab,
         KeyCode::Char(c) => Key::Char(c),
         _ => return None,
     })
@@ -327,8 +349,25 @@ fn spawn_scan(engine: Arc<Engine>, scanner: Arc<dyn Scanner>, root: String) -> S
     }
 }
 
+/// Live rows kept per update; the screen never shows more.
+const LIVE_MAX: usize = 64;
+
 fn progress_of(j: &ScanJob) -> Progress {
     let s = j.progress.snapshot();
+    let mut live: Vec<Live> = j
+        .progress
+        .tops()
+        .into_iter()
+        .map(|t| Live {
+            name: t.name,
+            is_dir: t.is_dir,
+            bytes: t.bytes,
+            done: t.done,
+        })
+        .collect();
+    live.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+    let live_more = live.len().saturating_sub(LIVE_MAX);
+    live.truncate(LIVE_MAX);
     Progress {
         files: s.files,
         dirs: s.dirs,
@@ -337,6 +376,8 @@ fn progress_of(j: &ScanJob) -> Progress {
         elapsed_ms: j.started.elapsed().as_millis() as u64,
         threads: j.threads,
         expected_bytes: j.expected_bytes,
+        live,
+        live_more,
     }
 }
 
@@ -535,6 +576,7 @@ mod tests {
             translate_key(KeyCode::Backspace, none),
             Some(Key::Backspace)
         );
+        assert_eq!(translate_key(KeyCode::Tab, none), Some(Key::Tab));
         assert_eq!(translate_key(KeyCode::F(1), none), None);
     }
 

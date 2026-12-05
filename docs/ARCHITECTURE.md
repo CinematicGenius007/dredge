@@ -26,7 +26,7 @@ dredge-cli ──► dredge-mcp ──► dredge-core ◄── dredge-scan
 |---|---|---|
 | `dredge-core` | `Index` + `IndexBuilder`, size accounting rules, snapshot IO, `Store` (data dir, prune and removal rules, RFC 0002), `Engine` (query functions), output types (serde + schemars), `Scanner` trait, `volumes()` | any filesystem walking, any `cfg(windows)` code |
 | `dredge-scan` | `WalkScanner`, platform directory enumeration (`cfg` modules + portable fallback) | queries, JSON, snapshots |
-| `dredge-render` | pure bar/legend/report rendering (Bayer dithering, color tiers, plain fallback) from `Segment`s to strings | I/O, terminal detection, queries |
+| `dredge-render` | pure rendering of the human view (`human.rs`), the fixed color of each kind (`Ink`), color tiers, `sanitize` | I/O, terminal detection, queries |
 | `dredge-tui` | `dredge tui`: pure state machine (`update(state, event) -> (state, effects)`), ratatui drawing, and a thin runner that calls `Engine`, restores the terminal on every exit path and copies text via OSC 52 | queries, any execution of suggested commands, any deletion |
 | `dredge-cli` | binary `dredge`: clap parsing, printing one JSON doc, exit codes, `dredge mcp` entry | any query logic |
 | `dredge-mcp` | rmcp stdio server, job manager, idle-unload cache, tool descriptions | any query logic |
@@ -133,7 +133,10 @@ pub trait Scanner: Send + Sync {
 ```
 
 `ScanProgress` is a struct of atomics (files, dirs, bytes, errors, cancel flag). The CLI
-prints it to stderr when stderr is a TTY; MCP reads it for `disk_job_status`. A scanner
+prints it to stderr when stderr is a TTY; MCP reads it for `disk_job_status`. It also holds
+optional live rows for the root's children: a scanner calls `set_tops` once it has listed the
+root and `top_listed` for each folder under a child, and the TUI shows `tops()` while it waits.
+Each row counts the folders under it not yet listed, so it knows when its size is final. A scanner
 checks `progress.cancelled()` between directories. Nothing in phase 1 sets the flag: the
 CLI has no Ctrl-C handler (that would need an extra dependency) and snapshots are written
 atomically, so an interrupted scan leaves no partial file.

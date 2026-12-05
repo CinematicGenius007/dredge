@@ -169,7 +169,7 @@ fn every_command_follows_the_skeleton() {
         // With color the same text comes out, only styled.
         let color = Caps {
             color: ColorTier::TrueColor,
-            glyphs: Glyphs::HalfBlock,
+            glyphs: Glyphs::Unicode,
         };
         for l in render_human(&out, &style(100, color))
             .into_iter()

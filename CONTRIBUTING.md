@@ -39,7 +39,7 @@ Run the benchmark when a change could affect scan speed or memory.
 
 `dredge tui` is behind the `tui` cargo feature of `dredge-cli`, on by default. Anything in
 `dredge-cli` that touches it needs `#[cfg(feature = "tui")]`, and the build without it must stay
-clean and keep `bar` and `mcp`:
+clean and keep `mcp`:
 
 ```
 cargo clippy -p dredge-cli --no-default-features -- -D warnings

@@ -1,6 +1,9 @@
 //! Drawing: `draw(frame, state, theme)` turns a [`State`] into cells. No input, no queries.
+//!
+//! Rows carry the color (RFC 0004): every folder row has a bar whose length is its share of
+//! the folder and whose cells are colored by what kind of data it holds.
 
-use dredge_render::{dot_bar, Caps, Ink, Segment, Shade};
+use dredge_render::Ink;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -10,21 +13,21 @@ use ratatui::Frame;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::state::{
-    crumbs, fmt_count, legend_cols, progress_text, Cat, Input, Insight, Level, Overview, Scan,
-    State, View, INSIGHT_LINES, MIN_HEIGHT, MIN_WIDTH,
+    fmt_count, progress_text, Cat, Entry, Insight, Level, Overview, Progress, Scan, State, View,
+    HINT_MIN_HEIGHT, INSIGHT_LINES, MIN_HEIGHT, MIN_WIDTH,
 };
 
-/// How colors are emitted. The bar's look is the same as `dredge bar` on every tier.
+/// How colors are emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Theme {
     TrueColor,
     Ansi256,
-    /// `NO_COLOR`: the plain glyph bar and no colors.
+    /// `NO_COLOR`: bars drawn with one plain glyph per kind, and no colors.
     Plain,
 }
 
 impl Theme {
-    /// Same environment rules as `dredge bar --color auto` on a terminal.
+    /// `NO_COLOR` turns color off; `COLORTERM` picks 24-bit color, else the 256-color palette.
     pub fn detect() -> Theme {
         let env = |k: &str| std::env::var(k).ok();
         Theme::from_env(
@@ -43,22 +46,17 @@ impl Theme {
         }
     }
 
-    fn color(self, shade: Shade) -> Color {
+    fn ink(self, ink: Ink) -> Color {
         match self {
             Theme::TrueColor => {
-                let (r, g, b) = shade.rgb();
+                let (r, g, b) = ink.rgb();
                 Color::Rgb(r, g, b)
             }
-            Theme::Ansi256 => Color::Indexed(shade.xterm256()),
+            Theme::Ansi256 => Color::Indexed(ink.xterm256()),
             Theme::Plain => Color::Reset,
         }
     }
 
-    fn ink(self, ink: Ink) -> Color {
-        self.color(Shade { ink, ground: false })
-    }
-
-    /// One accent per meaning, as in the CLI: orange marks a cleanup hint, amber a warning.
     fn accent(self, rgb: (u8, u8, u8), xterm: u8) -> Style {
         match self {
             Theme::TrueColor => Style::new().fg(Color::Rgb(rgb.0, rgb.1, rgb.2)),
@@ -67,6 +65,7 @@ impl Theme {
         }
     }
 
+    /// One accent per meaning, as in the CLI: orange marks a cleanup hint, amber a warning.
     fn hint(self) -> Style {
         self.accent((234, 88, 12), 208)
     }
@@ -74,12 +73,30 @@ impl Theme {
     fn warn(self) -> Style {
         self.accent((229, 165, 10), 214)
     }
+
+    /// The empty part of a bar: a faint line the filled cells grow along.
+    fn track(self) -> Style {
+        self.accent((51, 54, 60), 237)
+    }
+
+    fn ink_style(self, ink: Ink) -> Style {
+        match self {
+            Theme::Plain => Style::new(),
+            t => Style::new().fg(t.ink(ink)),
+        }
+    }
 }
 
 const DIM: Style = Style::new().fg(Color::DarkGray);
 const BOLD: Style = Style::new().add_modifier(Modifier::BOLD);
-const SELECTED: Style = Style::new().add_modifier(Modifier::REVERSED);
 const ERROR: Style = Style::new().fg(Color::Red).add_modifier(Modifier::BOLD);
+
+/// Cells in a row's bar on a wide enough terminal.
+pub const BAR_CELLS: usize = 24;
+const MARKER: &str = "\u{258c} ";
+const PARTIAL: [char; 7] = [
+    '\u{258f}', '\u{258e}', '\u{258d}', '\u{258c}', '\u{258b}', '\u{258a}', '\u{2589}',
+];
 
 pub fn draw(f: &mut Frame, s: &State, theme: Theme) {
     let area = f.area();
@@ -92,7 +109,7 @@ pub fn draw(f: &mut Frame, s: &State, theme: Theme) {
         return;
     }
     let w = area.width;
-    let body = Rect::new(0, 1, w, area.height - 2);
+    let body = inset(Rect::new(0, 1, w, area.height - 2));
     let edge = inset(Rect::new(0, 0, w, 1));
     let buf = f.buffer_mut();
     header(buf, s, edge, theme);
@@ -100,9 +117,8 @@ pub fn draw(f: &mut Frame, s: &State, theme: Theme) {
         help(buf, body);
     } else {
         match s.view {
-            View::Overview => overview(buf, s, body, theme),
-            View::Paths => paths(buf, s, body),
             View::Browse => browse(buf, s, body, theme),
+            View::Kinds => kinds(buf, s, body, theme),
             View::Insights => insights(buf, s, body),
         }
     }
@@ -120,9 +136,9 @@ pub fn draw(f: &mut Frame, s: &State, theme: Theme) {
 }
 
 // ---------------------------------------------------------------------------------------------
-pub const CONTROL_MARKER: &str = "(contains control characters)";
+// Text helpers (widths count display columns)
 
-// Text helpers (widths count Unicode scalar values, like dredge-render)
+pub const CONTROL_MARKER: &str = "(contains control characters)";
 
 fn fit(s: &str, width: usize) -> String {
     let owned = dredge_render::sanitize(s);
@@ -169,13 +185,6 @@ fn fit_tail(s: &str, width: usize) -> String {
     format!("…{}", tail.into_iter().rev().collect::<String>())
 }
 
-fn pad(s: &str, w: usize) -> String {
-    format!(
-        "{s}{}",
-        " ".repeat(w.saturating_sub(UnicodeWidthStr::width(s)))
-    )
-}
-
 fn lpad(s: &str, w: usize) -> String {
     format!(
         "{}{s}",
@@ -183,13 +192,18 @@ fn lpad(s: &str, w: usize) -> String {
     )
 }
 
-pub fn fmt_age(secs: u64) -> String {
-    match secs {
-        0..=59 => "<1m".into(),
-        60..=3599 => format!("{}m", secs / 60),
-        3600..=86_399 => format!("{}h", secs / 3600),
-        _ => format!("{}d", secs / 86_400),
-    }
+fn pad(s: &str, w: usize) -> String {
+    format!(
+        "{s}{}",
+        " ".repeat(w.saturating_sub(UnicodeWidthStr::width(s)))
+    )
+}
+
+fn width_of(spans: &[Span]) -> usize {
+    spans
+        .iter()
+        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
+        .sum()
 }
 
 /// Last line of defense: no control character from file-derived text reaches the terminal.
@@ -213,9 +227,6 @@ fn put(buf: &mut Buffer, rect: Rect, row: usize, line: Line) {
         buf.set_line(rect.x, rect.y + row as u16, &clean(line), rect.width);
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Header and status
 
 /// `~` for the home folder, as the CLI prints paths. Display only.
 fn tilde(path: &str) -> String {
@@ -243,9 +254,39 @@ fn path_spans(p: &str, dir: bool, max: usize) -> (Vec<Span<'static>>, usize) {
     (vec![Span::styled(parent, DIM), Span::raw(leaf)], w)
 }
 
+/// Left text and a right-aligned note on one line; the note is dropped when it does not fit.
+fn split_line(left: Vec<Span<'static>>, right: Span<'static>, w: usize) -> Line<'static> {
+    let lw = width_of(&left);
+    let rw = UnicodeWidthStr::width(right.content.as_ref());
+    let mut spans = left;
+    if lw + 2 + rw <= w {
+        spans.push(Span::raw(" ".repeat(w - lw - rw)));
+        spans.push(right);
+    }
+    Line::from(spans)
+}
+
+/// Two columns of margin on each side once the terminal is wide enough to spare them.
+fn inset(body: Rect) -> Rect {
+    let m = if body.width >= 40 { 2 } else { 0 };
+    Rect::new(body.x + m, body.y, body.width - 2 * m, body.height)
+}
+
+fn share_text(p: Option<f64>) -> String {
+    match p {
+        None => String::new(),
+        Some(p) if p > 0.0 && p < 1.0 => "<1%".into(),
+        Some(p) => format!("{p:.0}%"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Header and footer
+
 /// Snapshots older than this are flagged in amber, the same week the CLI uses.
 const STALE_SECS: u64 = dredge_render::human::STALE_SECS;
 
+/// `dredge › ~/Development/nebula` on the left; scan progress or the snapshot's age on the right.
 fn header(buf: &mut Buffer, s: &State, rect: Rect, theme: Theme) {
     let w = usize::from(rect.width);
     let (right, right_style) = match (&s.scan, &s.overview) {
@@ -270,16 +311,19 @@ fn header(buf: &mut Buffer, s: &State, rect: Rect, theme: Theme) {
         (Scan::Idle, None) if s.loaded => ("no snapshot".into(), DIM),
         (Scan::Idle, None) => (String::new(), DIM),
     };
+    let here = match (s.view, s.current()) {
+        (View::Browse, Some(l)) => l.listing.path.as_str(),
+        _ => s.root.as_str(),
+    };
     let lead = "dredge \u{203a} ";
     let rw = UnicodeWidthStr::width(right.as_str());
     let path_w = w
         .saturating_sub(lead.len() + if rw > 0 { rw + 2 } else { 0 })
         .max(8);
-    let title = fit_tail(&tilde(&s.root), path_w);
     let left = vec![
         Span::styled("dredge", BOLD),
         Span::styled(" \u{203a} ", DIM),
-        Span::styled(title, BOLD),
+        Span::styled(fit_tail(&tilde(here), path_w), BOLD),
     ];
     put(
         buf,
@@ -295,55 +339,37 @@ type Keys = &'static [(&'static str, &'static str)];
 fn hints(s: &State) -> (Keys, Keys) {
     const END: Keys = &[("?", "help"), ("q", "quit")];
     if s.help {
-        return (&[("?", "close help"), ("esc", "close")], &[("q", "quit")]);
+        return (&[("esc", "close help")], &[("q", "quit")]);
     }
+    let file = s
+        .current()
+        .and_then(Level::selected)
+        .is_some_and(|e| !e.is_dir);
     let left: Keys = match s.view {
-        View::Overview if s.scanning() && s.overview.is_some() => {
-            &[("esc", "cancel scan"), ("b", "browse last snapshot")]
-        }
-        View::Overview if s.scanning() => &[("esc", "cancel scan")],
-        View::Overview if s.overview.is_none() => &[("r", "scan")],
-        View::Overview => &[
-            ("\u{2190}\u{2192}", "category"),
-            ("\u{21b5}", "open"),
-            ("b", "browse"),
-            ("i", "insights"),
-            ("c", "copy hint"),
-            ("r", "rescan"),
-        ],
-        View::Paths => &[
-            ("\u{2191}\u{2193}", "select"),
-            ("\u{21b5}", "browse"),
-            ("y", "copy"),
-            ("esc", "back"),
-            ("i", "insights"),
-        ],
-        View::Browse
-            if s.current()
-                .and_then(Level::selected)
-                .is_some_and(|e| !e.is_dir) =>
-        {
-            &[
-                ("\u{2191}\u{2193}", "move"),
-                ("\u{2190}", "back"),
-                ("y", "copy path"),
-                ("/", "filter"),
-                ("g", "jump"),
-                ("esc", "exit"),
-            ]
-        }
-        View::Browse => &[
-            ("\u{2191}\u{2193}", "move"),
-            ("\u{2192}", "open"),
+        View::Browse if s.stack.is_empty() && s.scanning() => &[("esc", "cancel scan")],
+        View::Browse if s.stack.is_empty() => &[("r", "scan")],
+        View::Browse if file => &[
             ("\u{2190}", "back"),
             ("/", "filter"),
-            ("g", "jump"),
+            ("tab", "kinds"),
+            ("i", "insights"),
+            ("y", "copy path"),
+        ],
+        View::Browse => &[
+            ("\u{21b5}", "open"),
+            ("\u{2190}", "back"),
+            ("/", "filter"),
+            ("tab", "kinds"),
+            ("i", "insights"),
             ("y", "copy"),
-            ("esc", "exit"),
+        ],
+        View::Kinds => &[
+            ("\u{21b5}", "show in folder"),
+            ("y", "copy path"),
+            ("esc", "back"),
         ],
         View::Insights => &[
-            ("\u{2191}\u{2193}", "select"),
-            ("\u{21b5}", "show"),
+            ("\u{21b5}", "show in folder"),
             ("y", "copy command"),
             ("esc", "back"),
         ],
@@ -384,66 +410,23 @@ fn hint_line(s: &State, w: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Left text and a right-aligned note on one line; the note is dropped when it does not fit.
-fn split_line(left: Vec<Span<'static>>, right: Span<'static>, w: usize) -> Line<'static> {
-    let lw: usize = left
-        .iter()
-        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
-        .sum();
-    let rw = UnicodeWidthStr::width(right.content.as_ref());
-    let mut spans = left;
-    if lw + 2 + rw <= w {
-        spans.push(Span::raw(" ".repeat(w - lw - rw)));
-        spans.push(right);
-    }
-    Line::from(spans)
-}
-
-/// The prompt line while `/` or `g` owns the keyboard.
+/// The prompt line while `/` owns the keyboard.
 fn prompt(s: &State, w: usize, theme: Theme) -> Option<Line<'static>> {
-    let input = s.input.filter(|_| s.view == View::Browse && !s.help)?;
+    if !s.filtering || s.view != View::Browse || s.help {
+        return None;
+    }
     let level = s.current()?;
-    Some(match input {
-        Input::Filter => {
-            let shown = level.visible().len();
-            let total = level.listing.entries.len();
-            let mut accent = BOLD;
-            if theme != Theme::Plain {
-                accent = accent.fg(theme.ink(Ink::Caches));
-            }
-            split_line(
-                vec![
-                    Span::styled("/ ", accent),
-                    Span::raw(fit(&level.filter, w.saturating_sub(4))),
-                    Span::styled("\u{258f}", BOLD),
-                ],
-                Span::styled(format!("{shown} of {total}  Enter keep  Esc clear"), DIM),
-                w,
-            )
-        }
-        Input::Jump => {
-            let n = crumbs(&s.root, &level.listing.path).len().min(9);
-            split_line(
-                vec![
-                    Span::styled("g", BOLD),
-                    Span::raw(" jump to level   "),
-                    Span::styled(
-                        if n > 1 {
-                            format!("1\u{2013}{n}")
-                        } else {
-                            "1".into()
-                        },
-                        BOLD,
-                    ),
-                    Span::raw(" pick   "),
-                    Span::styled("~", BOLD),
-                    Span::raw(" root"),
-                ],
-                Span::styled("Esc cancel", DIM),
-                w,
-            )
-        }
-    })
+    let shown = level.visible().len();
+    let total = level.listing.entries.len();
+    Some(split_line(
+        vec![
+            Span::styled("/ ", BOLD.patch(theme.hint())),
+            Span::raw(fit(&level.filter, w.saturating_sub(4))),
+            Span::styled("\u{258f}", BOLD),
+        ],
+        Span::styled(format!("{shown} of {total}  Enter keep  Esc clear"), DIM),
+        w,
+    ))
 }
 
 fn status(buf: &mut Buffer, s: &State, rect: Rect, theme: Theme) {
@@ -463,412 +446,372 @@ fn status(buf: &mut Buffer, s: &State, rect: Rect, theme: Theme) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Overview
+// Bars
 
-fn segments(o: &Overview) -> Vec<Segment> {
-    let mut v: Vec<Segment> = o
-        .cats
-        .iter()
-        .map(|c| Segment::new(c.ink.label(), c.bytes, c.ink))
-        .collect();
-    if let Some(free) = o.free_bytes.filter(|f| *f > 0) {
-        v.push(Segment::new("Free", free, Ink::Free));
+/// The cells of a bar `cells` wide filled to `frac`, split by `mix` (largest first): a glyph
+/// and its kind for each filled cell, then `None` for the empty track. The last filled cell
+/// may be a partial block, and anything above zero shows at least a sliver.
+pub fn mix_cells(mix: &[(Ink, u64)], frac: f64, cells: usize) -> Vec<Option<(char, Ink)>> {
+    let frac = if frac.is_finite() {
+        frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut eighths = (frac * cells as f64 * 8.0).round() as usize;
+    if frac > 0.0 && cells > 0 {
+        eighths = eighths.max(1);
     }
-    v
+    let (full, rem) = (eighths / 8, eighths % 8);
+    let filled = full + usize::from(rem > 0);
+    let total: u64 = mix.iter().map(|(_, b)| b).sum();
+    // Each cell takes the kind found at its middle, so a kind's cells follow its share.
+    let ink_at = |i: usize| -> Ink {
+        if total == 0 {
+            return Ink::Other;
+        }
+        let at = (i as f64 + 0.5) / filled as f64 * total as f64;
+        let mut seen = 0u64;
+        for (ink, b) in mix {
+            seen += b;
+            if at < seen as f64 {
+                return *ink;
+            }
+        }
+        mix.last().map_or(Ink::Other, |(ink, _)| *ink)
+    };
+    (0..cells)
+        .map(|i| {
+            if i < full {
+                Some(('\u{2588}', ink_at(i)))
+            } else if i == full && rem > 0 {
+                Some((PARTIAL[rem - 1], ink_at(i)))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
-fn overview(buf: &mut Buffer, s: &State, body: Rect, theme: Theme) {
-    if let Scan::Running(p) = &s.scan {
-        return scanning(buf, s, p, inset(body), theme);
-    }
-    let Some(o) = &s.overview else {
-        let msg = if !s.loaded {
-            "Loading\u{2026}".to_string()
-        } else {
-            format!(
-                "No snapshot for {} yet.\nPress r to scan it.",
-                tilde(&s.root)
-            )
+/// A bar as spans: runs of one kind share a span. In the plain theme each kind draws its own
+/// glyph and a partial cell rounds to a whole one, so the split still reads without color.
+fn bar_spans(mix: &[(Ink, u64)], frac: f64, cells: usize, theme: Theme) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut run = String::new();
+    let mut run_style = Style::new();
+    for cell in mix_cells(mix, frac, cells) {
+        let (ch, style) = match cell {
+            Some((_, ink)) if theme == Theme::Plain => (ink.plain_glyph(), Style::new()),
+            Some((ch, ink)) => (ch, theme.ink_style(ink)),
+            None if theme == Theme::Plain => (' ', Style::new()),
+            None => ('\u{2500}', theme.track()),
         };
-        let area = inset(body);
-        for (i, l) in msg.lines().enumerate() {
-            put(buf, area, i + 1, Line::raw(fit(l, usize::from(area.width))));
+        if style != run_style && !run.is_empty() {
+            spans.push(Span::styled(std::mem::take(&mut run), run_style));
         }
-        return;
-    };
-    if o.cats.is_empty() {
-        put(
-            buf,
-            inset(body),
-            1,
-            Line::raw("No space used under this path."),
-        );
-        return;
+        run_style = style;
+        run.push(ch);
     }
-    let area = inset(body);
-    let w = usize::from(area.width);
-    let h = usize::from(area.height);
-    // Breathing room around the totals only when there is height to spare.
-    let roomy = h >= 16;
-    let mut row = usize::from(roomy);
-    put(buf, area, row, totals(o, w));
-    row += 1 + usize::from(roomy);
-
-    let segs = segments(o);
-    let focus = Some(s.focus);
-    if theme == Theme::Plain {
-        let line = &dredge_render::render_bar(&segs, w, focus, Caps::PLAIN)[0];
-        put(buf, area, row, Line::raw(line.0.clone()));
-        row += 1;
-    } else {
-        // Fine braille dots on the terminal's own background (the Paper board's bar); a taller
-        // bar when there is height to spare.
-        let rows = if h >= 30 { 3 } else { 2 };
-        for cells in dot_bar(&segs, w, rows, focus) {
-            let spans: Vec<Span> = cells
-                .iter()
-                .map(|c| Span::styled(c.ch.to_string(), Style::new().fg(theme.ink(c.ink))))
-                .collect();
-            put(buf, area, row, Line::from(spans));
-            row += 1;
-        }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, run_style));
     }
-    if let Some(c) = s.focused() {
-        let span = dredge_render::segment_spans(&segs, w)
-            .get(s.focus)
-            .copied()
-            .flatten();
-        put(buf, area, row, pointer(c, o, span, w));
-    }
-    row += 2;
-
-    // The top cleanup hint sits on the last row; the legend and the focused category's
-    // paths share what is left, the legend first.
-    let hint_rows = if h >= 10 { 2 } else { 0 };
-    let avail = h.saturating_sub(row + hint_rows);
-    let cols = legend_cols(&o.cats, area.width);
-    let entries = legend_entries(o, s.focus, theme, cols);
-    let total_rows = entries.len().div_ceil(cols);
-    let shown = total_rows.min(avail.saturating_sub(4).max(1)).min(avail);
-    let first = if shown >= total_rows {
-        0
-    } else {
-        (s.focus / cols + 1).saturating_sub(shown)
-    };
-    for (r, chunk) in entries.chunks(cols).skip(first).take(shown).enumerate() {
-        let mut spans = Vec::new();
-        for e in chunk {
-            spans.extend(e.iter().cloned());
-        }
-        put(buf, area, row + r, Line::from(spans));
-    }
-    row += shown;
-    let mut left = avail.saturating_sub(shown);
-    if left >= 3 {
-        if let Some(c) = s.focused() {
-            // A blank, the title, then one row per path (at least one, for the empty note).
-            let need = (2 + c.top.len().max(1)).min(left);
-            inside(
-                buf,
-                s,
-                c,
-                Rect::new(
-                    area.x,
-                    area.y + row as u16 + 1,
-                    area.width,
-                    (need - 1) as u16,
-                ),
-                theme,
-            );
-            row += need;
-            left -= need;
-        }
-    }
-    if hint_rows == 0 {
-        return;
-    }
-    // Spare rows hold a short list of cleanup hints; otherwise the top one sits on the last row.
-    let spare = left + hint_rows;
-    match s.insights.as_deref() {
-        Some(list) if list.len() > 1 && spare >= 4 => {
-            let k = list.len().min(spare - 2).min(HINTS_SHOWN);
-            hint_list(
-                buf,
-                list,
-                k,
-                Rect::new(area.x, area.y + row as u16 + 1, area.width, (k + 1) as u16),
-                theme,
-            );
-        }
-        _ => put(buf, area, h - 1, top_hint(s, w, theme)),
-    }
+    spans
 }
 
-/// Most cleanup hints the overview lists; `i` shows them all.
-const HINTS_SHOWN: usize = 5;
-
-/// `Cleanup hints`: the largest few, path first so the leaf always shows, the message after it.
-fn hint_list(buf: &mut Buffer, list: &[Insight], k: usize, area: Rect, theme: Theme) {
-    let w = usize::from(area.width);
-    let more = list.len().saturating_sub(k);
-    let right = if more > 0 {
-        format!("c copy the first   i all {}", list.len())
-    } else {
-        "c copy the first".into()
-    };
-    put(
-        buf,
-        area,
-        0,
-        split_line(
-            vec![
-                Span::styled("Cleanup hints", BOLD),
-                Span::styled("  dredge never runs these", DIM),
-            ],
-            Span::styled(right, DIM),
-            w,
-        ),
-    );
-    let hw = list
-        .iter()
-        .take(k)
-        .map(|i| i.human.len())
-        .max()
-        .unwrap_or(0);
-    for (n, ins) in list.iter().take(k).enumerate() {
-        let room = w.saturating_sub(2 + hw + 2);
-        // The path gets up to three fifths; the message fills what is left.
-        let (path, pw) = path_spans(&ins.path, true, (room * 3 / 5).max(room.min(16)));
-        let rest = room.saturating_sub(pw + 2);
-        let mut spans = vec![
-            Span::styled("\u{25c6} ", theme.hint()),
-            Span::styled(lpad(&ins.human, hw), BOLD),
-            Span::raw("  "),
-        ];
-        spans.extend(path);
-        if rest >= 8 {
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(fit(&ins.message, rest), DIM));
+/// The kinds present in some rows, largest first, as `█ developer  █ other`.
+fn key_line(mix: &[(Ink, u64)], w: usize, theme: Theme) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for (ink, _) in mix {
+        let swatch = if theme == Theme::Plain {
+            ink.plain_glyph()
+        } else {
+            '\u{2588}'
+        };
+        let n = usize::from(!spans.is_empty()) * 3 + 2 + ink.name().len();
+        if used + n > w {
+            break;
         }
-        put(buf, area, 1 + n, Line::from(spans));
-    }
-}
-
-/// Two columns of margin on each side once the terminal is wide enough to spare them.
-fn inset(body: Rect) -> Rect {
-    let m = if body.width >= 40 { 2 } else { 0 };
-    Rect::new(body.x + m, body.y, body.width - 2 * m, body.height)
-}
-
-/// `412.3 GiB used of 494.4 GiB · 82.1 GiB free`, or the folder's own size off a mount point.
-fn totals(o: &Overview, w: usize) -> Line<'static> {
-    let mut spans = vec![Span::styled(o.used_human.clone(), BOLD)];
-    match o.total_bytes.filter(|t| *t > 0) {
-        Some(t) => {
-            let pct = o.used_bytes as f64 / t as f64 * 100.0;
-            spans.push(Span::styled(
-                format!(" used of {} ({pct:.0}%)", dredge_core::util::human_bytes(t)),
-                DIM,
-            ));
+        if !spans.is_empty() {
+            spans.push(Span::raw("   "));
         }
-        None => spans.push(Span::styled(" in this folder", DIM)),
-    }
-    if let Some(f) = o.free_bytes {
-        spans.push(Span::styled("   \u{b7}   ", DIM));
-        spans.push(Span::styled(dredge_core::util::human_bytes(f), BOLD));
-        spans.push(Span::styled(" free", DIM));
-    }
-    let used: usize = spans
-        .iter()
-        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
-        .sum();
-    if used > w {
-        return Line::raw(fit(
-            &spans
-                .iter()
-                .map(|sp| sp.content.as_ref())
-                .collect::<String>(),
-            w,
-        ));
+        spans.push(Span::styled(format!("{swatch} "), theme.ink_style(*ink)));
+        spans.push(Span::styled(ink.name(), DIM));
+        used += n;
     }
     Line::from(spans)
 }
 
-/// The line under the bar: `└ Developer  300 MiB · 30% of disk · 12 files   ↵ open`, starting
-/// under the focused segment, or ending at it (`┘`) when it does not fit to the right. Detail
-/// is dropped from the end until one of the two fits.
-fn pointer(c: &Cat, o: &Overview, span: Option<(usize, usize)>, w: usize) -> Line<'static> {
-    let share = match o.total_bytes.filter(|t| *t > 0) {
-        Some(t) => format!("{:.1}% of disk", c.bytes as f64 / t as f64 * 100.0),
-        None => format!("{:.1}% of used", c.share),
-    };
-    let files = format!(
-        "{} {}",
-        fmt_count(c.files),
-        if c.files == 1 { "file" } else { "files" }
-    );
-    let open = if c.top.is_empty() {
-        ""
-    } else {
-        "   \u{21b5} open"
-    };
-    let label = c.ink.label();
-    let variants = [
-        (format!("  {} \u{b7} {share} \u{b7} {files}", c.human), open),
-        (format!("  {} \u{b7} {share} \u{b7} {files}", c.human), ""),
-        (format!("  {} \u{b7} {share}", c.human), ""),
-        (format!("  {}", c.human), ""),
-    ];
-    let (at, n) = span.unwrap_or((0, 1));
-    for (facts, open) in &variants {
-        let text_w = 2
-            + UnicodeWidthStr::width(label)
-            + UnicodeWidthStr::width(facts.as_str())
-            + UnicodeWidthStr::width(*open);
-        let body = |lead: &'static str, tail: &'static str| {
-            vec![
-                Span::styled(lead, DIM),
-                Span::styled(label.to_string(), BOLD),
-                Span::raw(facts.clone()),
-                Span::styled(open.to_string(), DIM),
-                Span::styled(tail, DIM),
-            ]
-        };
-        if at + text_w <= w {
-            let mut v = vec![Span::raw(" ".repeat(at))];
-            v.extend(body("\u{2514} ", ""));
-            return Line::from(v);
-        }
-        let end = (at + n).min(w);
-        if text_w <= end {
-            let mut v = vec![Span::raw(" ".repeat(end - text_w))];
-            v.extend(body("", " \u{2518}"));
-            return Line::from(v);
+/// Bytes by kind across `entries`, largest first.
+fn kinds_in<'a>(entries: impl Iterator<Item = &'a Entry>) -> Vec<(Ink, u64)> {
+    let mut totals: Vec<(Ink, u64)> = Vec::new();
+    for e in entries {
+        for &(ink, b) in &e.mix {
+            match totals.iter_mut().find(|(i, _)| *i == ink) {
+                Some(t) => t.1 += b,
+                None => totals.push((ink, b)),
+            }
         }
     }
-    Line::raw(fit(&format!("{label}  {}", c.human), w))
+    totals.retain(|(_, b)| *b > 0);
+    totals.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.name().cmp(b.0.name())));
+    totals
 }
 
-/// A cleanup hint covers `path` when one is inside the other.
-fn reclaimable(s: &State, path: &str) -> bool {
-    let p = std::path::Path::new(path);
-    s.insights.as_deref().is_some_and(|l| {
-        l.iter().any(|i| {
-            let q = std::path::Path::new(&i.path);
-            p.starts_with(q) || q.starts_with(p)
-        })
-    })
+/// Column widths shared by every row of a list: marker, size, share, bar, then the name.
+#[derive(Clone, Copy)]
+struct Cols {
+    size: usize,
+    bar: usize,
 }
 
-/// "Inside Developer": the focused category's largest paths with a share bar each.
-fn inside(buf: &mut Buffer, s: &State, c: &Cat, area: Rect, theme: Theme) {
-    let w = usize::from(area.width);
-    if c.top.is_empty() {
+const SHARE_W: usize = 4;
+const NAME_MIN: usize = 16;
+
+impl Cols {
+    fn new(w: usize, size: usize) -> Cols {
+        let size = size.max(4);
+        let fixed = 2 + size + 2 + SHARE_W + 2;
+        let bar = w.saturating_sub(fixed + 2 + NAME_MIN).min(BAR_CELLS);
+        Cols {
+            size,
+            bar: if bar >= 8 { bar } else { 0 },
+        }
+    }
+
+    /// Where the name starts.
+    fn name_at(self) -> usize {
+        2 + self.size + 2 + SHARE_W + 2 + if self.bar > 0 { self.bar + 2 } else { 0 }
+    }
+
+    /// Marker, size, share and bar as spans.
+    fn lead(
+        self,
+        selected: bool,
+        size: &str,
+        share: &str,
+        bar: Vec<Span<'static>>,
+        strong: Style,
+    ) -> Vec<Span<'static>> {
+        let mut spans = vec![
+            Span::styled(if selected { MARKER } else { "  " }, BOLD),
+            Span::styled(lpad(size, self.size), strong),
+            Span::styled(format!("  {}  ", lpad(share, SHARE_W)), DIM),
+        ];
+        if self.bar > 0 {
+            spans.extend(bar);
+            spans.push(Span::raw("  "));
+        }
+        spans
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browse
+
+fn browse(buf: &mut Buffer, s: &State, body: Rect, theme: Theme) {
+    let w = usize::from(body.width);
+    let Some(level) = s.current() else {
+        if let Scan::Running(p) = &s.scan {
+            return scanning(buf, s, p, body, theme);
+        }
+        let msg = if s.loaded && s.overview.is_none() {
+            format!(
+                "No snapshot for {} yet.\nPress r to scan it.",
+                tilde(&s.root)
+            )
+        } else {
+            "Loading\u{2026}".to_string()
+        };
+        for (i, l) in msg.lines().enumerate() {
+            put(buf, body, i + 1, Line::raw(fit(l, w)));
+        }
+        return;
+    };
+    let l = &level.listing;
+    let visible = level.visible();
+    put(buf, body, 0, lead(s, level, visible.len(), w));
+    put(
+        buf,
+        body,
+        1,
+        key_line(&kinds_in(visible.iter().map(|&i| &l.entries[i])), w, theme),
+    );
+    let tall = s.size.1 >= HINT_MIN_HEIGHT;
+    let rows = Rect::new(
+        body.x,
+        body.y + 3,
+        body.width,
+        body.height.saturating_sub(3 + if tall { 2 } else { 0 }),
+    );
+    if tall {
         put(
             buf,
-            area,
-            0,
-            Line::from(vec![
-                Span::styled("Inside ", DIM),
-                Span::styled(c.ink.label(), BOLD),
-                Span::styled("  no single large path; it is spread thin", DIM),
-            ]),
+            body,
+            usize::from(body.height) - 1,
+            hint_row(s, w, theme),
+        );
+    }
+    let cols = Cols::new(
+        w,
+        l.entries
+            .iter()
+            .map(|e| UnicodeWidthStr::width(e.human.as_str()))
+            .max()
+            .unwrap_or(0),
+    );
+    let up = usize::from(level.up_row());
+    if visible.is_empty() {
+        if up == 1 {
+            put(buf, rows, 0, up_line(s, level, level.on_up(), cols));
+        }
+        let msg = if l.entries.is_empty() {
+            "Empty folder. \u{2190} goes back.".to_string()
+        } else {
+            format!(
+                "Nothing here matches \u{201c}{}\u{201d}. Esc clears the filter.",
+                level.filter
+            )
+        };
+        put(
+            buf,
+            rows,
+            up,
+            Line::styled(fit(&format!("  {msg}"), w), DIM),
         );
         return;
     }
-    put(
-        buf,
-        area,
-        0,
-        Line::from(vec![
-            Span::styled("Inside ", DIM),
-            Span::styled(c.ink.label(), BOLD),
-            Span::styled("  largest paths", DIM),
-        ]),
-    );
-    let rows = usize::from(area.height).saturating_sub(1);
-    let ink = if theme == Theme::Plain {
-        Style::new()
-    } else {
-        Style::new().fg(theme.ink(c.ink))
-    };
-    let sizes: Vec<String> = (0..c.top.len())
-        .map(|i| {
-            c.top_bytes
-                .get(i)
-                .filter(|b| **b > 0)
-                .map_or_else(String::new, |b| dredge_core::util::human_bytes(*b))
-        })
-        .collect();
-    let sw = sizes.iter().map(|x| x.len()).max().unwrap_or(0);
-    let bar_w = if w >= 60 { 10 } else { 0 };
-    for (i, p) in c.top.iter().enumerate().take(rows) {
-        let frac = match (c.top_bytes.get(i), c.bytes) {
-            (Some(b), t) if t > 0 => (*b as f64 / t as f64).clamp(0.0, 1.0),
-            _ => 0.0,
-        };
-        let mut spans = vec![Span::styled(format!("{:>2}  ", i + 1), DIM)];
-        if bar_w > 0 {
-            let filled =
-                ((frac * bar_w as f64).round() as usize).clamp(usize::from(frac > 0.0), bar_w);
-            spans.push(Span::styled("\u{2501}".repeat(filled), ink));
-            spans.push(Span::styled("\u{2500}".repeat(bar_w - filled), DIM));
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::raw(lpad(&sizes[i], sw)));
-        spans.push(Span::raw("  "));
-        let tag = if reclaimable(s, p) {
-            "  \u{25c6} reclaimable"
+    let end = (level.offset + usize::from(rows.height)).min(up + visible.len());
+    for r in level.offset..end {
+        let selected = r == level.sel;
+        let line = if r < up {
+            up_line(s, level, selected, cols)
         } else {
-            ""
+            entry_line(&l.entries[visible[r - up]], selected, cols, w, theme)
         };
-        let used = 4 + if bar_w > 0 { bar_w + 2 } else { 0 } + sw + 2;
-        let room = w.saturating_sub(used);
-        let tag = if room >= 24 + tag.len() { tag } else { "" };
-        let (path, _) = path_spans(p, true, room.saturating_sub(UnicodeWidthStr::width(tag)));
-        spans.extend(path);
-        if !tag.is_empty() {
-            spans.push(Span::styled(tag, theme.hint()));
-        }
-        put(buf, area, 1 + i, Line::from(spans));
+        put(buf, rows, r - level.offset, line);
     }
 }
 
-/// The last body row: the largest cleanup hint, and how to act on it.
-fn top_hint(s: &State, w: usize, theme: Theme) -> Line<'static> {
-    let Some(list) = &s.insights else {
-        return Line::styled("\u{25c6} looking for cleanup hints\u{2026}", DIM);
-    };
-    let Some(top) = list.first() else {
-        return Line::styled("no cleanup hints for this path", DIM);
-    };
-    let more = list.len() - 1;
-    let right = if more > 0 {
-        format!("c copy   i {more} more")
+/// `316.1 GiB · 8 items, largest first`, with the volume's free space at the scan root.
+fn lead(s: &State, level: &Level, shown: usize, w: usize) -> Line<'static> {
+    let l = &level.listing;
+    let n = l.entries.len();
+    let mut facts = if level.filter.is_empty() {
+        format!(
+            " \u{b7} {n} {}, largest first",
+            if n == 1 { "item" } else { "items" }
+        )
     } else {
-        "c copy".into()
+        format!(
+            " \u{b7} {shown} of {n} match \u{201c}{}\u{201d}",
+            level.filter
+        )
     };
-    let rw = UnicodeWidthStr::width(right.as_str());
-    let lead = format!("{}  ", top.human);
-    let room = w.saturating_sub(2 + lead.len() + rw + 3);
-    // Path first, as in the list: its leaf always shows; the message fills what is left.
-    let (path, pw) = path_spans(&top.path, true, (room * 3 / 5).max(room.min(16)));
-    let mut left = vec![
-        Span::styled("\u{25c6} ", theme.hint()),
-        Span::styled(lead, BOLD),
+    if l.remaining > 0 {
+        facts.push_str(&format!(" (+{} more)", fmt_count(l.remaining as u64)));
+    }
+    let left = vec![
+        Span::styled(l.human.clone(), BOLD),
+        Span::styled(facts, DIM),
     ];
-    left.extend(path);
-    let rest = room.saturating_sub(pw + 2);
-    if rest >= 8 {
-        left.push(Span::raw("  "));
-        left.push(Span::styled(fit(&top.message, rest), DIM));
+    let at_root = std::path::Path::new(&l.path) == std::path::Path::new(&s.root);
+    let right = match &s.overview {
+        Some(o) if at_root => volume_text(o),
+        _ => String::new(),
+    };
+    if width_of(&left) > w {
+        return Line::styled(fit(&format!("{}{}", l.human, left[1].content), w), DIM);
     }
     split_line(left, Span::styled(right, DIM), w)
 }
 
-/// The scanning screen: what has been read so far, and a percentage only when there is an
-/// honest total to compare against.
-fn scanning(buf: &mut Buffer, s: &State, p: &crate::state::Progress, area: Rect, theme: Theme) {
+/// `82.1 GiB free of 494.4 GiB` when the root is a volume.
+fn volume_text(o: &Overview) -> String {
+    match (o.free_bytes, o.total_bytes.filter(|t| *t > 0)) {
+        (Some(f), Some(t)) => format!(
+            "{} free of {}",
+            dredge_core::util::human_bytes(f),
+            dredge_core::util::human_bytes(t)
+        ),
+        _ => String::new(),
+    }
+}
+
+fn entry_line(e: &Entry, selected: bool, cols: Cols, w: usize, theme: Theme) -> Line<'static> {
+    let faint = !e.is_dir || e.bytes == 0;
+    let strong = if selected { BOLD } else { Style::new() };
+    let name_style = match (selected, faint) {
+        (true, _) => BOLD,
+        (false, true) => DIM,
+        (false, false) => Style::new(),
+    };
+    let frac = e.pct_of_parent.unwrap_or(0.0) / 100.0;
+    let mut spans = cols.lead(
+        selected,
+        &e.human,
+        &share_text(e.pct_of_parent),
+        bar_spans(&e.mix, frac, cols.bar, theme),
+        strong,
+    );
+    let name = if e.is_dir {
+        format!("{}/", e.name)
+    } else {
+        e.name.clone()
+    };
+    spans.push(Span::styled(
+        fit(&name, w.saturating_sub(cols.name_at())),
+        name_style,
+    ));
+    Line::from(spans)
+}
+
+/// `../  parent`: the row that goes up a level, in the name lane.
+fn up_line(s: &State, level: &Level, selected: bool, cols: Cols) -> Line<'static> {
+    let parent = std::path::Path::new(&level.listing.path)
+        .parent()
+        .map(|p| tilde(&p.to_string_lossy()))
+        .unwrap_or_default();
+    let _ = s;
+    Line::from(vec![
+        Span::styled(if selected { MARKER } else { "  " }, BOLD),
+        Span::raw(" ".repeat(cols.name_at() - 2)),
+        Span::styled("../", if selected { BOLD } else { Style::new() }),
+        Span::styled(format!("  {parent}"), DIM),
+    ])
+}
+
+/// The last body row: the largest cleanup hint inside this folder.
+fn hint_row(s: &State, w: usize, theme: Theme) -> Line<'static> {
+    if s.insights.is_none() {
+        return Line::styled("\u{25c6} looking for cleanup hints\u{2026}", DIM);
+    }
+    let Some((top, n)) = s.hint_here() else {
+        return Line::default();
+    };
+    let here = s
+        .current()
+        .map_or(s.root.as_str(), |l| l.listing.path.as_str());
+    let rel = std::path::Path::new(&top.path)
+        .strip_prefix(here)
+        .ok()
+        .filter(|r| !r.as_os_str().is_empty())
+        .map_or_else(|| top.path.clone(), |r| r.to_string_lossy().into_owned());
+    let right = format!("i all {n}");
+    let lead = format!("{} reclaimable in ", top.human);
+    let room = w.saturating_sub(2 + UnicodeWidthStr::width(lead.as_str()) + right.len() + 3);
+    let (path, _) = path_spans(&rel, true, room.max(8));
+    let mut left = vec![
+        Span::styled("\u{25c6} ", theme.hint()),
+        Span::styled(top.human.clone(), BOLD),
+        Span::styled(" reclaimable in ", DIM),
+    ];
+    left.extend(path);
+    split_line(left, Span::styled(right, DIM), w)
+}
+
+/// The scanning screen before there is anything to browse: what has been read so far, and a
+/// percentage only when there is an honest total to compare against.
+fn scanning(buf: &mut Buffer, s: &State, p: &Progress, area: Rect, theme: Theme) {
     let w = usize::from(area.width);
     let h = usize::from(area.height);
     let mut row = usize::from(h >= 12);
@@ -927,18 +870,9 @@ fn scanning(buf: &mut Buffer, s: &State, p: &crate::state::Progress, area: Rect,
     match p.expected_bytes.filter(|e| *e > 0) {
         Some(total) => {
             let frac = (p.bytes as f64 / total as f64).min(0.99);
-            let bar_w = w.saturating_sub(24).clamp(0, 48);
-            let filled = (frac * bar_w as f64).round() as usize;
-            let accent = if theme == Theme::Plain {
-                BOLD
-            } else {
-                Style::new().fg(theme.ink(Ink::Caches))
-            };
-            let mut spans = vec![
-                Span::styled("\u{2501}".repeat(filled), accent),
-                Span::styled("\u{2500}".repeat(bar_w - filled), DIM),
-                Span::styled(format!("  {:.0}%", frac * 100.0), BOLD),
-            ];
+            let cells = w.saturating_sub(24).min(48);
+            let mut spans = bar_spans(&[(Ink::Caches, 1)], frac, cells, theme);
+            spans.push(Span::styled(format!("  {:.0}%", frac * 100.0), BOLD));
             // An estimate only once the rate has settled.
             if secs >= 2.0 && frac >= 0.02 {
                 let left = (secs / frac - secs).max(1.0);
@@ -970,6 +904,7 @@ fn scanning(buf: &mut Buffer, s: &State, p: &crate::state::Progress, area: Rect,
         ),
     }
     row += 2;
+    row = live_rows(buf, p, area, row, theme);
     let threads = match p.threads {
         0 => String::new(),
         1 => "reading with 1 thread, low priority so the machine stays usable".into(),
@@ -977,14 +912,89 @@ fn scanning(buf: &mut Buffer, s: &State, p: &crate::state::Progress, area: Rect,
     };
     put(buf, area, row, Line::styled(fit(&threads, w), DIM));
     row += 1;
-    let keep = match &s.overview {
-        Some(o) => format!(
-            "the snapshot from {} ago stays in use until this one finishes",
-            dredge_render::human::age(o.age_secs)
+    put(
+        buf,
+        area,
+        row,
+        Line::styled(
+            fit(
+                if p.live.is_empty() {
+                    "folders appear when the scan finishes"
+                } else {
+                    "\u{2026} still counting \u{b7} colors and Enter come when the scan finishes"
+                },
+                w,
+            ),
+            DIM,
         ),
-        None => "results appear when the scan finishes".into(),
+    );
+}
+
+/// The root's children as the scan reads them, largest first, from row `row`. Returns the row
+/// after them. Bars are grey: a folder's kinds are only known once the scan has finished.
+fn live_rows(buf: &mut Buffer, p: &Progress, area: Rect, mut row: usize, theme: Theme) -> usize {
+    let w = usize::from(area.width);
+    // Keep a blank line, the threads line and the note below the rows.
+    let room = usize::from(area.height).saturating_sub(row + 3);
+    if p.live.is_empty() || room < 3 {
+        return row;
+    }
+    let fits = if p.live.len() + usize::from(p.live_more > 0) <= room {
+        p.live.len()
+    } else {
+        room - 1
     };
-    put(buf, area, row, Line::styled(fit(&keep, w), DIM));
+    let shown = &p.live[..fits];
+    let rest = p.live.len() - fits + p.live_more;
+    let sizes: Vec<String> = shown
+        .iter()
+        .map(|l| dredge_core::util::human_bytes(l.bytes))
+        .collect();
+    let cols = Cols::new(
+        w,
+        sizes
+            .iter()
+            .map(|t| UnicodeWidthStr::width(t.as_str()))
+            .max()
+            .unwrap_or(0),
+    );
+    let total = p.bytes.max(1) as f64;
+    for (l, size) in shown.iter().zip(&sizes) {
+        let pct = l.bytes as f64 / total * 100.0;
+        let frac = (pct / 100.0).min(1.0);
+        let size_style = if l.done { Style::new() } else { DIM };
+        let mut spans = cols.lead(
+            false,
+            size,
+            &share_text(Some(pct)),
+            bar_spans(&[(Ink::Other, 1)], frac, cols.bar, theme),
+            size_style,
+        );
+        let mut name = if l.is_dir {
+            format!("{}/", l.name)
+        } else {
+            l.name.clone()
+        };
+        if !l.done {
+            name.push_str(" \u{2026}");
+        }
+        spans.push(Span::styled(
+            fit(&name, w.saturating_sub(cols.name_at())),
+            if l.done { Style::new() } else { DIM },
+        ));
+        put(buf, area, row, Line::from(spans));
+        row += 1;
+    }
+    if rest > 0 {
+        put(
+            buf,
+            area,
+            row,
+            Line::styled(format!("  + {} more", fmt_count(rest as u64)), DIM),
+        );
+        row += 1;
+    }
+    row + 1
 }
 
 fn elapsed(ms: u64) -> String {
@@ -997,403 +1007,130 @@ fn elapsed(ms: u64) -> String {
     }
 }
 
-/// One cell group per legend entry (focusable categories, then Free).
-fn legend_entries(
-    o: &Overview,
-    focus: usize,
-    theme: Theme,
-    cols: usize,
-) -> Vec<Vec<Span<'static>>> {
-    let lw = o
-        .cats
-        .iter()
-        .map(|c| c.ink.label().chars().count())
-        .chain([4])
-        .max()
-        .unwrap_or(4);
-    let hw = o
-        .cats
-        .iter()
-        .map(|c| c.human.chars().count())
-        .max()
-        .unwrap_or(0);
-    let colw = 3 + lw + 1 + hw + 3;
-    let mut all: Vec<(Ink, String, String, bool)> = o
-        .cats
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            (
-                c.ink,
-                c.ink.label().to_string(),
-                c.human.clone(),
-                i == focus,
-            )
-        })
-        .collect();
-    if let Some(free) = o.free_bytes.filter(|f| *f > 0) {
-        all.push((
-            Ink::Free,
-            "Free".into(),
-            dredge_core::util::human_bytes(free),
-            false,
-        ));
-    }
-    let n = all.len();
-    all.into_iter()
-        .enumerate()
-        .map(|(i, (ink, label, human, focused))| {
-            let body = format!("{} {}", pad(&label, lw), lpad(&human, hw));
-            let swatch = if theme == Theme::Plain {
-                ink.plain_glyph().to_string()
-            } else {
-                "\u{25a0}".to_string()
-            };
-            let mut sw = Style::new();
-            if theme != Theme::Plain {
-                sw = sw.fg(theme.ink(ink));
-            }
-            let text_style = if focused { BOLD } else { Style::new() };
-            let last_in_row = (i + 1) % cols == 0 || i + 1 == n;
-            let gutter = if last_in_row {
-                0
-            } else {
-                colw - (3 + body.chars().count())
-            };
-            vec![
-                Span::styled(if focused { "\u{203a}" } else { " " }, BOLD),
-                Span::styled(swatch, sw),
-                Span::raw(" "),
-                Span::styled(body, text_style),
-                Span::raw(" ".repeat(gutter)),
-            ]
-        })
-        .collect()
+// ---------------------------------------------------------------------------------------------
+// Kinds
+
+/// One screen row of Kinds: a kind, or one of its largest paths.
+enum KindRow<'a> {
+    Kind(&'a Cat),
+    Path(&'a Cat, usize),
 }
 
-// ---------------------------------------------------------------------------------------------
-// Lists
-
-fn subtitle(buf: &mut Buffer, body: Rect, text: String) {
+fn kinds(buf: &mut Buffer, s: &State, body: Rect, theme: Theme) {
+    let w = usize::from(body.width);
+    let Some(o) = &s.overview else { return };
+    let n = o.cats.len();
+    let left = vec![
+        Span::styled(o.used_human.clone(), BOLD),
+        Span::styled(
+            format!(
+                " in {} \u{b7} {n} {}, largest paths of each",
+                tilde(&s.root),
+                if n == 1 { "kind" } else { "kinds" }
+            ),
+            DIM,
+        ),
+    ];
     put(
         buf,
         body,
         0,
-        Line::styled(fit_tail(&text, usize::from(body.width)), DIM),
+        split_line(left, Span::styled(volume_text(o), DIM), w),
     );
-}
-
-fn list_area(body: Rect) -> Rect {
-    Rect::new(
+    let area = Rect::new(
         body.x,
-        body.y + 1,
+        body.y + 2,
         body.width,
-        body.height.saturating_sub(1),
-    )
-}
-
-fn paths(buf: &mut Buffer, s: &State, body: Rect) {
-    let Some(c) = s.focused() else { return };
-    subtitle(buf, body, format!("{}: largest paths", c.ink.label()));
-    let area = list_area(body);
-    let w = usize::from(area.width);
-    let offset = s
-        .paths_sel
-        .saturating_add(1)
-        .saturating_sub(usize::from(area.height));
-    for (i, p) in c.top.iter().enumerate().skip(offset) {
-        let style = if i == s.paths_sel {
-            SELECTED
-        } else {
-            Style::new()
-        };
-        put(
-            buf,
-            area,
-            i - offset,
-            Line::styled(pad(&fit_tail(p, w), w), style),
-        );
-    }
-}
-
-/// The name the breadcrumb shows for the scan root: `~` for the home directory, else its
-/// last component.
-fn root_label(root: &str) -> String {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty());
-    if home.is_some_and(|h| std::path::Path::new(&h) == std::path::Path::new(root)) {
-        return "~".into();
-    }
-    std::path::Path::new(root)
-        .file_name()
-        .map_or_else(|| root.to_string(), |n| n.to_string_lossy().into_owned())
-}
-
-/// `root › a › b › current`, numbered while `g` is pending. Middle levels fold into `…` when
-/// the line is too narrow, so the root and the current folder always show.
-fn breadcrumb(s: &State, level: &Level, w: usize) -> Line<'static> {
-    let paths = crumbs(&s.root, &level.listing.path);
-    let numbered = s.input == Some(Input::Jump);
-    let mut labels: Vec<(Option<usize>, String)> = paths
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            let label = if i == 0 && paths.len() > 1 || p == &s.root {
-                root_label(&s.root)
-            } else {
-                std::path::Path::new(p)
-                    .file_name()
-                    .map_or_else(|| p.clone(), |n| n.to_string_lossy().into_owned())
-            };
-            (Some(i + 1).filter(|n| numbered && *n <= 9), label)
-        })
-        .collect();
-
-    let l = &level.listing;
-    let mut right = if level.filter.is_empty() {
-        format!("{}  \u{b7}  {} items", l.human, l.entries.len())
-    } else {
-        format!(
-            "{} of {} match \u{201c}{}\u{201d}",
-            level.visible().len(),
-            l.entries.len(),
-            level.filter
-        )
-    };
-    if l.remaining > 0 {
-        right.push_str(&format!("  (+{} more)", l.remaining));
-    }
-
-    let tag_w = |t: &Option<usize>| t.map_or(0, |n| n.to_string().len() + 3);
-    let width = |ls: &[(Option<usize>, String)]| -> usize {
-        ls.iter()
-            .map(|(t, s)| tag_w(t) + UnicodeWidthStr::width(s.as_str()))
-            .sum::<usize>()
-            + 3 * ls.len().saturating_sub(1)
-    };
-    let room = w.saturating_sub(UnicodeWidthStr::width(right.as_str()) + 2);
-    let room = if room < 12 { w } else { room };
-    // Fold middle levels into one ellipsis, oldest first.
-    while width(&labels) > room && labels.len() > 2 {
-        if labels[1].1 == "\u{2026}" {
-            if labels.len() == 3 {
-                break;
-            }
-            labels.remove(2);
-        } else {
-            labels[1] = (None, "\u{2026}".into());
-        }
-    }
-    let n = labels.len();
-    let mut spans = Vec::new();
-    for (i, (tag, label)) in labels.into_iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::styled(" \u{203a} ", DIM));
-        }
-        if let Some(t) = tag {
-            spans.push(Span::styled(
-                format!(" {t} "),
-                BOLD.add_modifier(Modifier::REVERSED),
-            ));
-            spans.push(Span::raw(" "));
-        }
-        let last = i + 1 == n;
-        spans.push(Span::styled(label, if last { BOLD } else { Style::new() }));
-    }
-    let used: usize = spans
-        .iter()
-        .map(|sp| UnicodeWidthStr::width(sp.content.as_ref()))
-        .sum();
-    if used > w {
-        return Line::styled(fit_tail(&level.listing.path, w), BOLD);
-    }
-    split_line(spans, Span::styled(right, DIM), w)
-}
-
-fn share_text(p: Option<f64>) -> String {
-    match p {
-        None => String::new(),
-        Some(p) if p > 0.0 && p < 1.0 => "<1%".into(),
-        Some(p) => format!("{p:.0}%"),
-    }
-}
-
-fn browse(buf: &mut Buffer, s: &State, body: Rect, theme: Theme) {
-    let Some(level) = s.current() else { return };
-    let w = usize::from(body.width);
-    put(buf, body, 0, breadcrumb(s, level, w));
-    let l = &level.listing;
-    let area = list_area(body);
-    if l.entries.is_empty() {
-        let mut row = 0;
-        if level.up_row() {
-            put(buf, area, 0, up_line(s, level, level.on_up(), w, theme));
-            row = 1;
-        }
-        put(
-            buf,
-            area,
-            row,
-            Line::styled("  Empty folder. \u{2190} goes back.", DIM),
-        );
-        return;
-    }
-    let visible = level.visible();
-    if visible.is_empty() {
+        body.height.saturating_sub(2),
+    );
+    if o.cats.is_empty() {
         put(
             buf,
             area,
             0,
-            Line::styled(
-                fit(
-                    &format!(
-                        "  Nothing here matches \u{201c}{}\u{201d}. Esc clears the filter.",
-                        level.filter
-                    ),
-                    w,
-                ),
-                DIM,
-            ),
+            Line::styled("  No space used under this path.", DIM),
         );
         return;
     }
-
-    // marker 2, name, [2 bar], 2 size, 2 share
-    let hw = l
-        .entries
+    let mut rows: Vec<KindRow> = Vec::new();
+    for c in &o.cats {
+        rows.push(KindRow::Kind(c));
+        rows.extend((0..c.top.len()).map(|p| KindRow::Path(c, p)));
+    }
+    let selected_path = s.kind_path();
+    let sel_row = rows
         .iter()
-        .map(|e| e.human.chars().count())
-        .max()
-        .unwrap_or(0)
-        .max(4);
-    let sw = 5;
-    let bar_w = if w >= 60 { 12 } else { 0 };
-    // The bar takes its own width plus a two-column gap on each side of its cells.
-    let bar_total = if bar_w > 0 { bar_w + 2 } else { 0 };
-    let name_w = w.saturating_sub(2 + bar_total + 2 + hw + 2 + sw).max(4);
-    let gap = |n: usize| " ".repeat(n);
-
-    let head = format!(
-        "  {}{}{}{}{}{}",
-        pad("NAME", name_w),
-        gap(bar_total),
-        gap(2),
-        lpad("SIZE", hw),
-        gap(2),
-        lpad("SHARE", sw)
+        .position(|r| matches!(r, KindRow::Path(c, p) if Some(c.top[*p].as_str()) == selected_path))
+        .unwrap_or(0);
+    let offset = sel_row.saturating_sub(usize::from(area.height).saturating_sub(1));
+    let sizes: Vec<String> = o
+        .cats
+        .iter()
+        .flat_map(|c| {
+            std::iter::once(c.human.clone()).chain(
+                c.top_bytes
+                    .iter()
+                    .map(|b| dredge_core::util::human_bytes(*b)),
+            )
+        })
+        .collect();
+    let cols = Cols::new(
+        w,
+        sizes
+            .iter()
+            .map(|x| UnicodeWidthStr::width(x.as_str()))
+            .max()
+            .unwrap_or(0),
     );
-    put(buf, area, 0, Line::styled(fit(&head, w), DIM));
-    let rows = Rect::new(
-        area.x,
-        area.y + 1,
-        area.width,
-        area.height.saturating_sub(1),
-    );
-
-    let accent = |ink: Ink| {
-        if theme == Theme::Plain {
-            Style::new()
-        } else {
-            Style::new().fg(theme.ink(ink))
-        }
-    };
-    let up = usize::from(level.up_row());
-    let end = (level.offset + usize::from(rows.height)).min(up + visible.len());
-    for r in level.offset..end {
-        let selected = r == level.sel;
-        if r < up {
-            put(
-                buf,
-                rows,
-                r - level.offset,
-                up_line(s, level, selected, w, theme),
-            );
-            continue;
-        }
-        let e = &l.entries[visible[r - up]];
-        let name = if e.is_dir {
-            format!("{}/", e.name)
-        } else {
-            e.name.clone()
-        };
-        let row_style = if selected {
-            SELECTED.add_modifier(Modifier::BOLD)
-        } else {
-            Style::new()
-        };
-        let mut spans = vec![Span::styled(
-            if selected { "\u{258c} " } else { "  " },
-            accent(Ink::Developer).add_modifier(Modifier::BOLD),
-        )];
-        spans.push(Span::styled(pad(&fit(&name, name_w), name_w), row_style));
-        if bar_w > 0 {
-            let cells = bar_w - 2;
-            let filled = e.pct_of_parent.map_or(0, |p| {
-                let n = (p / 100.0 * cells as f64).round() as usize;
-                if p > 0.0 {
-                    n.clamp(1, cells)
+    let used = o.used_bytes.max(1) as f64;
+    for (i, row) in rows.iter().enumerate().skip(offset) {
+        let line = match row {
+            KindRow::Kind(c) => {
+                let mut spans = cols.lead(
+                    false,
+                    &c.human,
+                    &share_text(Some(c.share)),
+                    bar_spans(&[(c.ink, 1)], c.share / 100.0, cols.bar, theme),
+                    BOLD,
+                );
+                spans.push(Span::styled(
+                    c.ink.name(),
+                    BOLD.patch(theme.ink_style(c.ink)),
+                ));
+                Line::from(spans)
+            }
+            KindRow::Path(c, p) => {
+                let selected = i == sel_row;
+                let bytes = c.top_bytes.get(*p).copied().unwrap_or(0);
+                let size = if bytes > 0 {
+                    dredge_core::util::human_bytes(bytes)
                 } else {
-                    0
+                    String::new()
+                };
+                let share = (bytes > 0).then(|| bytes as f64 / used * 100.0);
+                let mut spans = cols.lead(
+                    selected,
+                    &size,
+                    &share_text(share),
+                    bar_spans(&[(c.ink, 1)], bytes as f64 / used, cols.bar, theme),
+                    if selected { BOLD } else { Style::new() },
+                );
+                let room = w.saturating_sub(cols.name_at() + 2);
+                let (mut path, _) = path_spans(&c.top[*p], true, room);
+                if selected {
+                    path = path.into_iter().map(|sp| sp.patch_style(BOLD)).collect();
                 }
-            });
-            spans.push(Span::styled(gap(2), row_style));
-            spans.push(Span::styled(
-                "\u{2501}".repeat(filled),
-                accent(if e.is_dir { Ink::Developer } else { Ink::Other }).patch(row_style),
-            ));
-            spans.push(Span::styled(
-                "\u{2500}".repeat(cells - filled),
-                DIM.patch(row_style),
-            ));
-            spans.push(Span::styled(gap(2), row_style));
-        }
-        spans.push(Span::styled(
-            format!("{}{}", gap(2), lpad(&e.human, hw)),
-            row_style,
-        ));
-        spans.push(Span::styled(
-            format!("{}{}", gap(2), lpad(&share_text(e.pct_of_parent), sw)),
-            if selected { row_style } else { DIM },
-        ));
-        put(buf, rows, r - level.offset, Line::from(spans));
+                spans.push(Span::raw("  "));
+                spans.extend(path);
+                Line::from(spans)
+            }
+        };
+        put(buf, area, i - offset, line);
     }
 }
 
-/// `../  parent`: the row that goes up a level, in the name lane, with no size.
-fn up_line(s: &State, level: &Level, selected: bool, w: usize, theme: Theme) -> Line<'static> {
-    let parent = std::path::Path::new(&level.listing.path)
-        .parent()
-        .map(|p| {
-            if p == std::path::Path::new(&s.root) {
-                root_label(&s.root)
-            } else {
-                p.file_name()
-                    .map_or_else(|| p.to_string_lossy(), |n| n.to_string_lossy())
-                    .into_owned()
-            }
-        })
-        .unwrap_or_default();
-    let style = if selected {
-        SELECTED.add_modifier(Modifier::BOLD)
-    } else {
-        Style::new()
-    };
-    let marker = if theme == Theme::Plain {
-        Style::new()
-    } else {
-        Style::new().fg(theme.ink(Ink::Developer))
-    };
-    let tail = fit(&format!("  {parent}"), w.saturating_sub(5));
-    let fill = " ".repeat(w.saturating_sub(5 + tail.width()));
-    Line::from(vec![
-        Span::styled(
-            if selected { "\u{258c} " } else { "  " },
-            marker.add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("../", style),
-        Span::styled(tail, DIM.patch(style)),
-        Span::styled(fill, style),
-    ])
-}
+// ---------------------------------------------------------------------------------------------
+// Insights
 
 /// The command as displayed: control characters made visible, with a marker when there were any.
 fn command_shown(cmd: &str) -> String {
@@ -1405,19 +1142,21 @@ fn command_shown(cmd: &str) -> String {
 }
 
 fn insight_lines(i: &Insight, selected: bool, w: usize) -> [Line<'static>; INSIGHT_LINES] {
-    let mark = if selected { "\u{203a} " } else { "  " };
     let head = if selected { BOLD } else { Style::new() };
     [
         Line::from(vec![
-            Span::styled(mark, BOLD),
+            Span::styled(if selected { MARKER } else { "  " }, BOLD),
             Span::styled(
                 fit(&format!("{}  {}", i.human, i.message), w.saturating_sub(2)),
                 head,
             ),
         ]),
-        Line::styled(format!("  {}", fit_tail(&i.path, w.saturating_sub(2))), DIM),
+        Line::styled(
+            format!("  {}", fit_tail(&tilde(&i.path), w.saturating_sub(2))),
+            DIM,
+        ),
         Line::from(vec![
-            Span::raw("  $ "),
+            Span::styled("  $ ", DIM),
             Span::raw(fit(
                 &command_shown(&i.suggested_command),
                 w.saturating_sub(4),
@@ -1427,13 +1166,25 @@ fn insight_lines(i: &Insight, selected: bool, w: usize) -> [Line<'static>; INSIG
 }
 
 fn insights(buf: &mut Buffer, s: &State, body: Rect) {
-    subtitle(
+    let w = usize::from(body.width);
+    put(
         buf,
         body,
-        "Insights: y copies a command to the clipboard, dredge never runs it".into(),
+        0,
+        Line::styled(
+            fit(
+                "Cleanup hints: y copies a command to the clipboard, dredge never runs it",
+                w,
+            ),
+            DIM,
+        ),
     );
-    let area = list_area(body);
-    let w = usize::from(area.width);
+    let area = Rect::new(
+        body.x,
+        body.y + 1,
+        body.width,
+        body.height.saturating_sub(1),
+    );
     let Some(list) = &s.insights else {
         put(buf, area, 0, Line::styled("Loading\u{2026}", DIM));
         return;
@@ -1470,37 +1221,25 @@ fn insights(buf: &mut Buffer, s: &State, body: Rect) {
 fn help(buf: &mut Buffer, body: Rect) {
     Clear.render(body, buf);
     let rows = [
-        ("\u{2190} \u{2192} h l", "move category focus (wraps)"),
+        ("\u{2191} \u{2193} j k", "move; PgUp PgDn Home End jump"),
         (
-            "\u{2191} \u{2193} k j",
-            "move by legend row / list selection",
+            "\u{21b5} \u{2192} l",
+            "open a folder, or show a path in its folder",
         ),
         (
-            "Enter",
-            "open: category \u{2192} largest paths \u{2192} folders",
+            "\u{2190} h \u{232b} Esc",
+            "back up one folder (Esc clears a filter first)",
         ),
-        ("b", "browse the scan root as folders"),
-        (
-            "\u{2192} \u{2190}",
-            "open a folder / up one level, past where you came in",
-        ),
-        ("/", "filter this folder; Enter keeps it, Esc clears"),
-        ("g 1-9 ~", "jump to a breadcrumb level, or ~ for the root"),
-        ("Esc", "leave browse (or clear the filter)"),
-        ("i", "toggle cleanup insights"),
-        (
-            "c",
-            "copy the top hint's command from the overview (never run)",
-        ),
-        (
-            "y",
-            "copy the selected path, or an insight's command (never run)",
-        ),
-        ("r", "rescan the root in the background"),
-        ("Esc", "while scanning: cancel; the last snapshot stays"),
-        ("?", "toggle this help"),
+        ("/", "filter this folder by name"),
+        ("~", "back to the scan root"),
+        ("Tab", "space by kind, with the largest paths of each"),
+        ("i", "cleanup hints"),
+        ("y", "copy the selected path, or a hint's command"),
+        ("r", "rescan in the background (Esc at the root cancels)"),
+        ("?", "this help"),
         ("q Ctrl-C", "quit"),
     ];
+    let w = usize::from(body.width);
     put(buf, body, 0, Line::styled("Keys", BOLD));
     for (i, (k, d)) in rows.iter().enumerate() {
         put(
@@ -1508,11 +1247,23 @@ fn help(buf: &mut Buffer, body: Rect) {
             body,
             i + 1,
             Line::from(vec![
-                Span::styled(pad(k, 15), BOLD),
-                Span::raw(fit(d, usize::from(body.width).saturating_sub(15))),
+                Span::styled(pad(k, 14), BOLD),
+                Span::raw(fit(d, w.saturating_sub(14))),
             ]),
         );
     }
+    put(
+        buf,
+        body,
+        rows.len() + 2,
+        Line::styled(
+            fit(
+                "dredge only reads: it never deletes, moves or runs anything.",
+                w,
+            ),
+            DIM,
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -1521,16 +1272,14 @@ mod tests {
     use ratatui::Terminal;
 
     use super::*;
-    use crate::state::{
-        update, Cat, Entry, Event, Insight, Key, Listing, Overview, Progress, State,
-    };
+    use crate::state::{update, Event, Key, Listing, Live, Progress, State};
 
     fn cat(ink: Ink, bytes: u64, top: &[&str]) -> Cat {
         Cat {
             ink,
             bytes,
             human: dredge_core::util::human_bytes(bytes),
-            share: bytes as f64 / 6.0,
+            share: bytes as f64 / (600 << 20) as f64 * 100.0,
             files: 12,
             top: top.iter().map(|s| s.to_string()).collect(),
             top_bytes: top.iter().map(|_| bytes / 2).collect(),
@@ -1559,12 +1308,51 @@ mod tests {
         }
     }
 
-    fn loaded(size: (u16, u16)) -> State {
-        update(
+    fn entry(dir: &str, name: &str, is_dir: bool, bytes: u64, mix: &[(Ink, u64)]) -> Entry {
+        Entry {
+            name: name.into(),
+            path: format!("{dir}/{name}"),
+            is_dir,
+            bytes,
+            human: dredge_core::util::human_bytes(bytes),
+            pct_of_parent: Some(bytes as f64 / (600 << 20) as f64 * 100.0),
+            mix: mix.to_vec(),
+        }
+    }
+
+    fn root_listing() -> Listing {
+        Listing {
+            path: "/data".into(),
+            human: "600.0 MiB".into(),
+            entries: vec![
+                entry(
+                    "/data",
+                    "proj",
+                    true,
+                    400 << 20,
+                    &[(Ink::Developer, 300 << 20), (Ink::Other, 100 << 20)],
+                ),
+                entry(
+                    "/data",
+                    "pics",
+                    true,
+                    200 << 20,
+                    &[(Ink::Photos, 200 << 20)],
+                ),
+                entry("/data", "notes.txt", false, 4096, &[(Ink::Documents, 4096)]),
+                entry("/data", "empty", true, 0, &[]),
+            ],
+            remaining: 0,
+        }
+    }
+
+    fn home(size: (u16, u16)) -> State {
+        let s = update(
             State::new("/data", size),
             Event::Overview(Ok(Some(overview()))),
         )
-        .0
+        .0;
+        update(s, Event::Browsed(Ok(root_listing()))).0
     }
 
     fn render(s: &State, theme: Theme) -> Buffer {
@@ -1584,160 +1372,194 @@ mod tests {
             .join("\n")
     }
 
+    fn row_with(b: &Buffer, needle: &str) -> Option<(u16, String)> {
+        text(b)
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(needle))
+            .map(|(y, l)| (y as u16, l.to_string()))
+    }
+
     fn press(s: State, k: Key) -> State {
         update(s, Event::Key(k)).0
     }
 
+    fn insights(n: usize) -> Vec<Insight> {
+        (0..n)
+            .map(|i| Insight {
+                human: format!("{i} GiB"),
+                message: format!("message number {i}"),
+                path: format!("/data/proj/p{i}"),
+                suggested_command: format!("rm -rf /data/proj/p{i}"),
+            })
+            .collect()
+    }
+
     #[test]
-    fn overview_at_80x24_follows_the_board() {
-        let s = loaded((80, 24));
+    fn browse_at_80x24_follows_the_board() {
+        let s = update(home((80, 24)), Event::Insights(Ok(insights(3)))).0;
         let b = render(&s, Theme::TrueColor);
         let t = text(&b);
         for want in [
             "dredge \u{203a} /data",
             "Data \u{b7} apfs \u{b7} scanned 2 h ago",
-            "600.0 MiB used of 1000.0 MiB (60%)",
-            "400.0 MiB free",
-            "\u{2514} Developer  300.0 MiB \u{b7} 30.0% of disk \u{b7} 12 files   \u{21b5} open",
-            "Photos",
-            "Caches",
-            "Free",
-            "Inside Developer",
-            "150.0 MiB  /data/proj/node_modules/",
-            "looking for cleanup hints",
+            "600.0 MiB \u{b7} 4 items, largest first",
+            "400.0 MiB free of 1000.0 MiB",
+            "developer   \u{2588} photos   \u{2588} other   \u{2588} documents",
+            "proj/",
+            "pics/",
+            "notes.txt",
+            "empty/",
+            "\u{25c6} 0 GiB reclaimable in proj/p0/",
+            "i all 3",
+            "\u{21b5} open",
+            "tab kinds",
+            "i insights",
             "? help",
             "q quit",
         ] {
             assert!(t.contains(want), "missing {want:?} in:\n{t}");
         }
-        // The braille dot bar, in the ink colors on the terminal's background, inside a
-        // two-column margin.
-        let braille = |c: &ratatui::buffer::Cell| {
-            c.symbol()
-                .chars()
-                .all(|ch| ('\u{2800}'..='\u{28ff}').contains(&ch))
-        };
-        let bar = b[(2, 4)].clone();
-        assert!(braille(&bar), "{:?}", bar.symbol());
-        assert!(matches!(bar.fg, Color::Rgb(..)) && bar.bg == Color::Reset);
-        assert!(braille(&b[(77, 5)]));
-        assert_eq!(b[(78, 5)].symbol(), " ");
+        assert!(!t.contains("NAME"), "no column header");
+        // The selected row is marked, and its name starts after the bar.
+        let (y, line) = row_with(&b, "proj/").unwrap();
+        assert!(line.starts_with(&format!("  {MARKER}")), "{line}");
+        assert!(line.contains("400.0 MiB   67%  "), "{line}");
+        let col = |l: &str, needle: &str| UnicodeWidthStr::width(&l[..l.find(needle).unwrap()]);
+        let name_x = col(&line, "proj/");
+        assert_eq!(name_x, 2 + Cols::new(76, 9).name_at(), "{line}");
+        // Files and empty folders are faint.
+        let (fy, fline) = row_with(&b, "notes.txt").unwrap();
+        let fx = col(&fline, "notes.txt") as u16;
+        assert_eq!(b[(fx, fy)].fg, Color::DarkGray);
+        assert_ne!(b[(name_x as u16, y)].fg, Color::DarkGray);
     }
 
     #[test]
-    fn tui_bar_is_the_dot_bar() {
-        let s = loaded((80, 24));
-        let b = render(&s, Theme::TrueColor);
-        let segs = segments(&overview());
-        let rows = dot_bar(&segs, 76, 2, Some(0));
-        for (y, row) in rows.iter().enumerate() {
-            for (x, c) in row.iter().enumerate() {
-                let cell = &b[(2 + x as u16, 4 + y as u16)];
-                assert_eq!(cell.symbol(), c.ch.to_string());
-                assert_eq!(cell.fg, Theme::TrueColor.ink(c.ink));
-            }
-        }
+    fn row_bars_are_colored_by_kind() {
+        let b = render(&home((80, 24)), Theme::TrueColor);
+        let (y, _) = row_with(&b, "proj/").unwrap();
+        let start = 2 + 2 + 9 + 2 + SHARE_W as u16 + 2;
+        let cells: Vec<_> = (0..BAR_CELLS as u16)
+            .map(|i| b[(start + i, y)].clone())
+            .collect();
+        let dev = Theme::TrueColor.ink(Ink::Developer);
+        let other = Theme::TrueColor.ink(Ink::Other);
+        // 67% of 24 cells: 16 cells, three quarters Developer, then Other, then the track.
+        assert!(cells[..12]
+            .iter()
+            .all(|c| c.fg == dev && c.symbol() == "\u{2588}"));
+        assert!(cells[12..16].iter().all(|c| c.fg == other));
+        assert!(cells[16..].iter().all(|c| c.symbol() == "\u{2500}"));
     }
 
     #[test]
-    fn focus_moves_the_pointer_and_the_inside_list() {
-        let s = press(loaded((80, 24)), Key::Right);
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(
-            t.contains("/data/pics") && !t.contains("node_modules"),
-            "{t}"
-        );
-        // The pointer starts under the Photos segment, which begins after Developer's cells.
-        let segs = segments(&overview());
-        let (at, _) = dredge_render::segment_spans(&segs, 76)[1].unwrap();
-        let line = row_with(&render(&s, Theme::TrueColor), "\u{2514} Photos").unwrap();
-        assert_eq!(line.find('\u{2514}'), Some(2 + at), "{line}");
-        let s = press(s, Key::Right);
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("no single large path"), "{t}");
-        let ptr = row_with(&render(&s, Theme::TrueColor), "Caches  ").unwrap();
-        assert!(!ptr.contains("\u{21b5} open"), "nothing to open: {ptr}");
+    fn mix_cells_fill_split_and_round() {
+        let mix = [(Ink::Developer, 3), (Ink::Photos, 1)];
+        let c = mix_cells(&mix, 1.0, 8);
+        let inks: Vec<_> = c.iter().map(|x| x.unwrap().1).collect();
+        assert_eq!(&inks[..6], &[Ink::Developer; 6]);
+        assert_eq!(&inks[6..], &[Ink::Photos; 2]);
+        // A partial last cell.
+        let c = mix_cells(&mix, 0.625, 4);
+        assert_eq!(c[2].unwrap().0, '\u{258c}');
+        assert_eq!(c[3], None);
+        // Anything above zero shows a sliver; zero shows none.
+        assert_eq!(mix_cells(&mix, 1e-9, 24)[0].unwrap().0, '\u{258f}');
+        assert!(mix_cells(&mix, 0.0, 24).iter().all(Option::is_none));
+        assert!(mix_cells(&[], 0.5, 4)[0].is_some_and(|(_, i)| i == Ink::Other));
+        assert!(mix_cells(&mix, f64::NAN, 4).iter().all(Option::is_none));
+        assert_eq!(mix_cells(&mix, 2.0, 4).len(), 4);
     }
 
     #[test]
-    fn pointer_ends_under_a_segment_near_the_right_edge() {
-        let mut s = loaded((80, 24));
-        s.focus = 2;
-        let segs = segments(s.overview.as_ref().unwrap());
-        let (at, n) = dredge_render::segment_spans(&segs, 76)[2].unwrap();
-        let line = row_with(&render(&s, Theme::TrueColor), "Caches  100").unwrap();
-        // Text that fits to the right starts with └; otherwise it ends with ┘ under the segment.
-        match (line.find('\u{2514}'), line.find('\u{2518}')) {
-            (Some(x), None) => assert_eq!(x, 2 + at, "{line}"),
-            (None, Some(_)) => {
-                let end = line.trim_end().chars().count();
-                assert_eq!(end, 2 + at + n, "{line}");
-            }
-            _ => panic!("no pointer glyph: {line}"),
-        }
-    }
-
-    #[test]
-    fn top_hint_and_reclaimable_paths() {
-        let s = loaded((80, 24));
-        let list = vec![
-            Insight {
-                human: "150.0 MiB".into(),
-                message: "Node dependencies".into(),
-                path: "/data/proj/node_modules".into(),
-                suggested_command: "rm -rf /data/proj/node_modules".into(),
-            },
-            Insight {
-                human: "1.0 MiB".into(),
-                message: "other".into(),
-                path: "/elsewhere".into(),
-                suggested_command: "true".into(),
-            },
-        ];
-        let s = update(s, Event::Insights(Ok(list))).0;
-        let b = render(&s, Theme::TrueColor);
-        // Room to spare: a short list, path first, message after.
+    fn plain_theme_draws_kind_glyphs_and_no_colors() {
+        let b = render(&home((80, 24)), Theme::Plain);
+        assert!(b
+            .content
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
+        let (_, line) = row_with(&b, "proj/").unwrap();
+        assert!(line.contains("============!!!!"), "{line}");
         let t = text(&b);
-        assert!(
-            t.contains("Cleanup hints  dredge never runs these")
-                && t.contains("c copy the first")
-                && t.contains("\u{25c6} 150.0 MiB  /data/proj/node_modules/  Node dependencies")
-                && t.contains("\u{25c6}   1.0 MiB  /elsewhere/  other"),
-            "{t}"
-        );
-        // Short terminal: one line, the top hint only.
-        let short = update(s.clone(), Event::Resize(80, 14)).0;
-        let hint = row_with(&render(&short, Theme::TrueColor), "\u{25c6} 150.0 MiB").unwrap();
-        assert!(
-            hint.contains("Node dependencies")
-                && hint.contains("node_modules")
-                && hint.contains("c copy   i 1 more"),
-            "{hint}"
-        );
-        let nm = row_with(&b, " 1  \u{2501}").unwrap();
-        assert!(nm.contains("/data/proj/node_modules/"), "{nm}");
-        assert!(nm.contains("\u{25c6} reclaimable"), "{nm}");
-        let target = row_with(&b, "/data/proj/target").unwrap();
-        assert!(!target.contains("reclaimable"), "{target}");
-        let s = update(s, Event::Insights(Ok(vec![]))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("no cleanup hints for this path"), "{t}");
+        assert!(t.contains("= developer"), "{t}");
     }
 
     #[test]
-    fn stale_snapshot_is_flagged_in_the_header() {
+    fn narrow_terminals_drop_the_bar_before_the_name() {
+        let b = render(&home((40, 12)), Theme::TrueColor);
+        let (_, line) = row_with(&b, "proj/").unwrap();
+        assert!(!line.contains('\u{2588}'), "{line}");
+        assert!(row_with(&b, "notes.txt").is_some());
+    }
+
+    #[test]
+    fn header_shows_the_folder_and_flags_stale_snapshots() {
+        let s = press(home((80, 24)), Key::Enter);
+        let s = update(
+            s,
+            Event::Browsed(Ok(Listing {
+                path: "/data/proj".into(),
+                human: "400.0 MiB".into(),
+                entries: vec![entry("/data/proj", "src", true, 1, &[(Ink::Developer, 1)])],
+                remaining: 0,
+            })),
+        )
+        .0;
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(
+            t.lines()
+                .next()
+                .unwrap()
+                .contains("dredge \u{203a} /data/proj"),
+            "{t}"
+        );
+        assert!(t.contains("../  /data"), "{t}");
+        assert!(
+            !t.contains("free of"),
+            "volume totals only at the root: {t}"
+        );
         let mut o = overview();
         o.age_secs = 9 * 86_400;
-        let s = update(State::new("/data", (80, 24)), Event::Overview(Ok(Some(o)))).0;
-        let b = render(&s, Theme::TrueColor);
-        let head = text(&b).lines().next().unwrap().to_string();
+        let mut s = home((80, 24));
+        s.overview = Some(o);
+        let head = text(&render(&s, Theme::TrueColor))
+            .lines()
+            .next()
+            .unwrap()
+            .to_string();
         assert!(head.contains("! scanned 9 days ago"), "{head}");
+    }
+
+    #[test]
+    fn kinds_list_each_kind_with_its_largest_paths() {
+        let s = press(home((90, 24)), Key::Tab);
+        let b = render(&s, Theme::TrueColor);
+        let t = text(&b);
+        for want in [
+            "600.0 MiB in /data \u{b7} 3 kinds, largest paths of each",
+            "300.0 MiB   50%",
+            "developer",
+            "photos",
+            "caches",
+            "150.0 MiB   25%",
+            "/data/proj/node_modules/",
+            "/data/pics/",
+            "\u{21b5} show in folder",
+        ] {
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
+        }
+        let (_, line) = row_with(&b, "node_modules").unwrap();
+        assert!(line.contains(MARKER), "{line}");
+        let s = press(press(s, Key::Down), Key::Down);
+        let (_, line) = row_with(&render(&s, Theme::TrueColor), "/data/pics").unwrap();
+        assert!(line.contains(MARKER), "{line}");
     }
 
     #[test]
     fn scanning_screen_is_honest_about_progress() {
         let scan = |expected: Option<u64>| {
-            let s = press(loaded((80, 24)), Key::Char('r'));
+            let (s, _) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
             let p = Progress {
                 files: 120_000,
                 dirs: 9_000,
@@ -1746,6 +1568,7 @@ mod tests {
                 elapsed_ms: 4_000,
                 threads: 2,
                 expected_bytes: expected,
+                ..Progress::default()
             };
             text(&render(&update(s, Event::Progress(p)).0, Theme::TrueColor))
         };
@@ -1758,9 +1581,8 @@ mod tests {
             "50%",
             "about 4.0s left",
             "reading with 2 threads",
-            "the snapshot from 2 h ago stays in use",
+            "folders appear when the scan finishes",
             "esc cancel scan",
-            "b browse last snapshot",
         ] {
             assert!(t.contains(want), "missing {want:?} in:\n{t}");
         }
@@ -1772,29 +1594,77 @@ mod tests {
     }
 
     #[test]
-    fn small_and_tiny_terminals_do_not_panic() {
-        for size in [(40, 10), (20, 6), (24, 7), (30, 12)] {
-            let t = text(&render(&loaded(size), Theme::Ansi256));
-            assert!(t.contains("/data") || t.contains("data"), "{size:?}:\n{t}");
+    fn scanning_fills_in_the_root_folders() {
+        let live = |name: &str, bytes: u64, done: bool| Live {
+            name: name.into(),
+            is_dir: true,
+            bytes,
+            done,
+        };
+        let p = Progress {
+            bytes: 400 << 20,
+            live: vec![
+                live("Projects", 300 << 20, false),
+                live("Pictures", 80 << 20, true),
+                live("Music", 20 << 20, true),
+            ],
+            live_more: 4,
+            ..Progress::default()
+        };
+        let at = |size: (u16, u16)| {
+            let (s, _) = update(State::new("/data", size), Event::Overview(Ok(None)));
+            text(&render(
+                &update(s, Event::Progress(p.clone())).0,
+                Theme::TrueColor,
+            ))
+        };
+        let t = at((80, 24));
+        let line = |name: &str| t.lines().find(|l| l.contains(name)).unwrap().to_string();
+        assert!(line("Projects/").contains("300.0 MiB") && line("Projects/").contains("75%"));
+        assert!(line("Projects/").contains("Projects/ \u{2026}"), "{t}");
+        assert!(!line("Pictures/").contains('\u{2026}'), "{t}");
+        assert!(t.contains("+ 4 more"), "{t}");
+        assert!(
+            t.contains("colors and Enter come when the scan finishes"),
+            "{t}"
+        );
+        // Too short for rows: the counters stay, the rows go.
+        let t = at((80, 12));
+        assert!(t.contains("read so far") && !t.contains("Projects/"), "{t}");
+    }
+
+    #[test]
+    fn a_cancelled_first_scan_offers_r() {
+        let (s, _) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
+        let t = text(&render(&press(s, Key::Esc), Theme::TrueColor));
+        assert!(
+            t.contains("No snapshot for /data yet.") && t.contains("press r to scan"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn insights_list_shows_message_and_command_and_scrolls() {
+        let s = press(home((80, 24)), Key::Char('i'));
+        let mut s = update(s, Event::Insights(Ok(insights(30)))).0;
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(
+            t.contains("message number 0") && t.contains("$ rm -rf /data/proj/p0"),
+            "{t}"
+        );
+        assert!(t.contains("dredge never runs it"), "{t}");
+        for _ in 0..15 {
+            s = press(s, Key::Down);
         }
-        for size in [(10, 3), (19, 24), (80, 5), (1, 1), (0, 0)] {
-            let s = loaded(size);
-            let t = text(&render(&s, Theme::TrueColor));
-            if size.0 > 0 && size.1 > 0 && size != (1, 1) {
-                assert!(
-                    t.contains("small") || t.contains("Terminal") || t.contains("too"),
-                    "{size:?}:\n{t}"
-                );
-            }
-        }
-        let t = text(&render(&loaded((10, 3)), Theme::TrueColor));
-        assert!(t.contains("too small"), "{t}");
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(t.contains("message number 15"), "{t}");
+        assert!(!t.contains("number 0 "), "{t}");
     }
 
     #[test]
     fn insights_show_sanitized_command_with_marker() {
-        let mut s = loaded((100, 24));
-        s.view = crate::state::View::Insights;
+        let mut s = home((100, 24));
+        s.view = View::Insights;
         s.insights = Some(vec![Insight {
             human: "1 GiB".into(),
             message: "m\x1b[2Jx".into(),
@@ -1814,379 +1684,104 @@ mod tests {
     }
 
     #[test]
-    fn every_view_survives_every_size() {
-        let listing = Listing {
-            path: "/data/proj".into(),
-            human: "1.0 GiB".into(),
-            entries: (0..40)
-                .map(|i| Entry {
-                    name: format!("entry-{i}"),
-                    path: format!("/data/proj/entry-{i}"),
-                    is_dir: i % 2 == 0,
-                    bytes: 1 << 20,
-                    human: "1.0 MiB".into(),
-                    pct_of_parent: Some(2.5),
-                })
-                .collect(),
-            remaining: 3,
-        };
-        let ins = vec![Insight {
-            human: "4.2 GiB".into(),
-            message: "node_modules is re-created by npm install".into(),
-            path: "/data/proj/node_modules".into(),
-            suggested_command: "rm -rf /data/proj/node_modules".into(),
-        }];
-        for w in [0u16, 1, 5, 20, 21, 33, 80, 200] {
-            for h in [0u16, 1, 5, 6, 7, 9, 24, 60] {
-                let base = loaded((w, h));
-                let paths = press(base.clone(), Key::Enter);
-                let browse = update(paths.clone(), Event::Browsed(Ok(listing.clone()))).0;
-                let insights = update(
-                    press(base.clone(), Key::Char('i')),
-                    Event::Insights(Ok(ins.clone())),
+    fn filter_prompt_and_empty_states() {
+        let s = press(home((80, 24)), Key::Char('/'));
+        let s = press(press(s, Key::Char('p')), Key::Char('i'));
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(t.contains("/ pi") && t.contains("1 of 4"), "{t}");
+        assert!(t.contains("1 of 4 match \u{201c}pi\u{201d}"), "{t}");
+        let s = press(s, Key::Char('z'));
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(t.contains("Nothing here matches"), "{t}");
+        let s = press(press(s, Key::Esc), Key::Enter);
+        let s = update(
+            s,
+            Event::Browsed(Ok(Listing {
+                path: "/data/proj".into(),
+                human: "0 B".into(),
+                entries: vec![],
+                remaining: 0,
+            })),
+        )
+        .0;
+        let t = text(&render(&s, Theme::TrueColor));
+        assert!(t.contains("Empty folder.") && t.contains("../"), "{t}");
+    }
+
+    #[test]
+    fn long_browse_list_scrolls_with_the_selection() {
+        let mut l = root_listing();
+        l.entries = (0..200)
+            .map(|i| {
+                entry(
+                    "/data",
+                    &format!("d{i:03}"),
+                    true,
+                    1 << 20,
+                    &[(Ink::Other, 1)],
                 )
-                .0;
-                let help = press(base.clone(), Key::Char('?'));
-                let scanning = update(
-                    press(base.clone(), Key::Char('r')),
-                    Event::Progress(Progress {
-                        files: 9,
-                        dirs: 2,
-                        bytes: 5,
-                        errors: 1,
-                        elapsed_ms: 4000,
-                        threads: 2,
-                        expected_bytes: Some(20),
-                    }),
-                )
-                .0;
-                let mut nosnap = update(
-                    State::new("/very/long/root/path/to/somewhere", (w, h)),
-                    Event::Overview(Ok(None)),
-                )
-                .0;
-                nosnap.status = None;
-                for s in [base, paths, browse, insights, help, scanning, nosnap] {
-                    for theme in [Theme::TrueColor, Theme::Plain] {
-                        let _ = render(&s, theme);
-                    }
-                }
-            }
+            })
+            .collect();
+        let mut s = update(home((80, 24)), Event::Browsed(Ok(l))).0;
+        s.stack.remove(0);
+        for _ in 0..150 {
+            s = press(s, Key::Down);
         }
-    }
-
-    #[test]
-    fn no_snapshot_offers_rescan() {
-        let s = update(State::new("/data", (80, 24)), Event::Overview(Ok(None))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(
-            t.contains("No snapshot for /data yet.") && t.contains("Press r to scan"),
-            "{t}"
-        );
-        assert!(t.contains("r scan") && t.contains("no snapshot"), "{t}");
-        let s = press(s, Key::Char('r'));
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(
-            t.contains("Scanning /data") && t.contains("results appear when the scan finishes"),
-            "{t}"
-        );
-        assert!(!t.contains("browse last snapshot"), "{t}");
-    }
-
-    #[test]
-    fn zero_byte_categories_and_empty_overview() {
-        let mut o = overview();
-        o.cats.clear();
-        o.used_bytes = 0;
-        let s = update(State::new("/data", (80, 24)), Event::Overview(Ok(Some(o)))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("No space used"), "{t}");
-        let mut o = overview();
-        o.cats.truncate(1);
-        o.cats[0].bytes = 0;
-        o.cats[0].human = "0 B".into();
-        o.cats[0].share = 0.0;
-        o.used_bytes = 0;
-        o.free_bytes = None;
-        let s = update(State::new("/data", (80, 24)), Event::Overview(Ok(Some(o)))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("0.0% of disk"), "{t}");
-    }
-
-    #[test]
-    fn plain_theme_uses_glyph_bar_without_colors() {
-        let b = render(&loaded((40, 12)), Theme::Plain);
-        // 10 body rows: no spare line, so the bar sits right under the totals.
-        let row: String = (0..40).map(|x| b[(x, 2)].symbol().to_string()).collect();
-        assert!(
-            row.contains('=') && row.contains('+') && !row.contains('\u{2580}'),
-            "{row}"
-        );
-        assert_eq!(b[(2, 2)].fg, Color::Reset);
+        let b = render(&s, Theme::TrueColor);
+        let (_, line) = row_with(&b, "d150/").unwrap();
+        assert!(line.contains(MARKER), "{line}");
+        assert!(row_with(&b, "d000/").is_none());
     }
 
     #[test]
     fn error_status_shows_in_red() {
-        let s = update(loaded((80, 24)), Event::Browsed(Err("boom: gone".into()))).0;
+        let s = update(home((80, 24)), Event::Browsed(Err("boom: gone".into()))).0;
         let b = render(&s, Theme::TrueColor);
         let last: String = (0..80).map(|x| b[(x, 23)].symbol().to_string()).collect();
         assert!(last.contains("boom: gone"));
         assert_eq!(b[(2, 23)].fg, Color::Red);
     }
 
-    fn big_listing(n: usize) -> Listing {
-        Listing {
-            path: "/data/big".into(),
-            human: "9.0 GiB".into(),
-            entries: (0..n)
-                .map(|i| Entry {
-                    name: format!("item{i:03}"),
-                    path: format!("/data/big/item{i:03}"),
-                    is_dir: false,
-                    bytes: 1000,
-                    human: "1000 B".into(),
-                    pct_of_parent: None,
-                })
-                .collect(),
-            remaining: 0,
-        }
-    }
-
-    #[test]
-    fn long_browse_list_scrolls_with_the_selection() {
-        let s = press(loaded((80, 24)), Key::Enter);
-        let mut s = update(s, Event::Browsed(Ok(big_listing(100)))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        // ../ takes the first row, so one entry fewer fits.
-        assert!(
-            t.contains("../  data") && t.contains("item018") && !t.contains("item019"),
-            "{t}"
-        );
-        assert!(
-            t.contains("NAME") && t.contains("SIZE") && t.contains("SHARE"),
-            "{t}"
-        );
-        for _ in 0..50 {
-            s = press(s, Key::Down);
-        }
-        let b = render(&s, Theme::TrueColor);
-        let t = text(&b);
-        assert!(t.contains("item050"), "{t}");
-        assert!(!t.contains("item000") && !t.contains("item030"), "{t}");
-        // The selected row is the last visible one, and it is highlighted.
-        let sel_row = (0..24u16)
-            .find(|&y| {
-                (0..80)
-                    .map(|x| b[(x, y)].symbol().to_string())
-                    .collect::<String>()
-                    .contains("item050")
-            })
-            .unwrap();
-        assert_eq!(b[(0, sel_row)].symbol(), "\u{258c}");
-        assert!(b[(2, sel_row)].modifier.contains(Modifier::REVERSED));
-        assert_eq!(sel_row, 22);
-        let s = press(s, Key::End);
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("item099") && !t.contains("item050"), "{t}");
-        let s = press(s, Key::Home);
-        assert!(text(&render(&s, Theme::TrueColor)).contains("item000"));
-    }
-
-    fn tree(path: &str, names: &[(&str, bool, f64)]) -> Listing {
-        Listing {
-            path: path.into(),
-            human: "84.2 GiB".into(),
-            entries: names
-                .iter()
-                .map(|&(n, d, p)| Entry {
-                    name: n.into(),
-                    path: format!("{path}/{n}"),
-                    is_dir: d,
-                    bytes: 1,
-                    human: "1.0 GiB".into(),
-                    pct_of_parent: Some(p),
-                })
-                .collect(),
-            remaining: 0,
-        }
-    }
-
-    /// First body row containing `needle` (the header row is skipped).
-    fn row_with(b: &Buffer, needle: &str) -> Option<String> {
-        (1..b.area.height)
-            .map(|y| {
-                (0..b.area.width)
-                    .map(|x| b[(x, y)].symbol().to_string())
-                    .collect::<String>()
-            })
-            .find(|r| r.contains(needle))
-    }
-
-    #[test]
-    fn browse_shows_breadcrumb_bars_and_share() {
-        let s = press(loaded((80, 24)), Key::Char('b'));
-        let s = update(s, Event::Browsed(Ok(tree("/data", &[("proj", true, 0.0)])))).0;
-        let s = press(s, Key::Right);
-        let s = update(
-            s,
-            Event::Browsed(Ok(tree(
-                "/data/proj",
-                &[("app", true, 51.0), ("notes.txt", false, 0.4)],
-            ))),
-        )
-        .0;
-        let b = render(&s, Theme::TrueColor);
-        let crumb = row_with(&b, "\u{203a}").unwrap();
-        assert!(crumb.starts_with("data \u{203a} proj"), "{crumb}");
-        assert!(
-            crumb.contains("84.2 GiB") && crumb.contains("2 items"),
-            "{crumb}"
-        );
-        let app = row_with(&b, "app/").unwrap();
-        assert!(
-            app.contains("\u{2501}") && app.trim_end().ends_with("51%"),
-            "{app}"
-        );
-        let file = row_with(&b, "notes.txt").unwrap();
-        assert!(
-            file.trim_end().ends_with("<1%") && !file.contains("notes.txt/"),
-            "{file}"
-        );
-        // A file selected: the hints say y copies it and drop "open".
-        let s = press(s, Key::Down);
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("y copy path"), "{t}");
-    }
-
-    #[test]
-    fn breadcrumb_numbers_while_jumping_and_folds_when_narrow() {
-        let mut s = press(loaded((80, 24)), Key::Char('b'));
-        s = update(s, Event::Browsed(Ok(tree("/data", &[("a", true, 1.0)])))).0;
-        for p in [
-            "/data/a",
-            "/data/a/bb",
-            "/data/a/bb/ccc",
-            "/data/a/bb/ccc/dddd",
-        ] {
-            s = press(s, Key::Right);
-            let name = match p.rsplit('/').next().unwrap() {
-                "a" => "bb",
-                "bb" => "ccc",
-                "ccc" => "dddd",
-                _ => "e",
-            };
-            s = update(s, Event::Browsed(Ok(tree(p, &[(name, true, 1.0)])))).0;
-        }
-        let s = press(s, Key::Char('g'));
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains(" 1  data") && t.contains(" 5  dddd"), "{t}");
-        assert!(
-            t.contains("jump to level") && t.contains("1\u{2013}5"),
-            "{t}"
-        );
-        // Narrow: the middle folds into an ellipsis but root and current stay.
-        let s = update(press(s, Key::Esc), Event::Resize(34, 12)).0;
-        let crumb = row_with(&render(&s, Theme::TrueColor), "\u{203a}").unwrap();
-        assert!(
-            crumb.contains("data") && crumb.contains("\u{2026}") && crumb.contains("dddd"),
-            "{crumb}"
-        );
-    }
-
-    #[test]
-    fn filter_bar_and_empty_states() {
-        let s = press(loaded((80, 24)), Key::Char('b'));
-        let s = update(
-            s,
-            Event::Browsed(Ok(tree(
-                "/data",
-                &[
-                    ("next", true, 9.0),
-                    ("react", true, 5.0),
-                    ("next-auth", true, 1.0),
-                ],
-            ))),
-        )
-        .0;
-        let s = ["/", "n", "e", "x"]
-            .iter()
-            .fold(s, |s, c| press(s, Key::Char(c.chars().next().unwrap())));
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("/ nex") && t.contains("2 of 3"), "{t}");
-        assert!(!t.contains("react"), "{t}");
-        let s = press(press(s, Key::Char('z')), Key::Enter);
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(t.contains("Nothing here matches"), "{t}");
-        assert!(t.contains("0 of 3 match"), "{t}");
-        let s = update(
-            press(press(s, Key::Esc), Key::Right),
-            Event::Browsed(Ok(tree("/data/next", &[]))),
-        )
-        .0;
-        assert!(text(&render(&s, Theme::TrueColor)).contains("Empty folder"));
-    }
-
-    #[test]
-    fn insights_list_shows_message_and_command_and_scrolls() {
-        let many: Vec<Insight> = (0..30)
-            .map(|i| Insight {
-                human: format!("{i} GiB"),
-                message: format!("message number {i}"),
-                path: format!("/data/p{i}"),
-                suggested_command: format!("rm -rf /data/p{i}"),
-            })
-            .collect();
-        let s = press(loaded((80, 24)), Key::Char('i'));
-        let mut s = update(s, Event::Insights(Ok(many))).0;
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(
-            t.contains("message number 0") && t.contains("$ rm -rf /data/p0"),
-            "{t}"
-        );
-        assert!(t.contains("dredge never runs it"), "{t}");
-        for _ in 0..15 {
-            s = press(s, Key::Down);
-        }
-        let t = text(&render(&s, Theme::TrueColor));
-        assert!(
-            t.contains("message number 15") && t.contains("$ rm -rf /data/p15"),
-            "{t}"
-        );
-        assert!(
-            !t.contains("message number 0\n") && !t.contains("number 0 "),
-            "{t}"
-        );
-    }
-
     #[test]
     fn help_lists_the_keys() {
         let t = text(&render(
-            &press(loaded((80, 24)), Key::Char('?')),
+            &press(home((80, 24)), Key::Char('?')),
             Theme::TrueColor,
         ));
-        for k in [
-            "Enter",
-            "Esc",
-            "filter",
-            "breadcrumb",
-            "insights",
-            "never run",
-            "rescan",
-            "quit",
+        for want in [
+            "Tab",
+            "space by kind",
+            "cleanup hints",
+            "never deletes",
+            "esc close help",
         ] {
-            assert!(t.contains(k), "{k}\n{t}");
+            assert!(t.contains(want), "missing {want:?} in:\n{t}");
         }
     }
 
     #[test]
-    fn paths_scroll_to_selected_item() {
-        let mut s = loaded((40, 10));
-        s.overview.as_mut().unwrap().cats[0].top =
-            (0..20).map(|i| format!("path-{i:02}")).collect();
-        s = press(s, Key::Enter);
-        s = press(s, Key::End);
-        let t = text(&render(&s, Theme::Plain));
-        assert!(t.contains("path-19"), "{t}");
+    fn every_view_survives_every_size() {
+        let h = update(home((80, 24)), Event::Insights(Ok(insights(4)))).0;
+        let (scan, _) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
+        let views = [
+            h.clone(),
+            press(h.clone(), Key::Tab),
+            press(h.clone(), Key::Char('i')),
+            press(h.clone(), Key::Char('?')),
+            press(h.clone(), Key::Char('/')),
+            scan,
+            State::new("/data", (80, 24)),
+        ];
+        for v in views {
+            for w in [1, 19, 20, 21, 30, 39, 40, 41, 60, 79, 120, 300] {
+                for ht in [1, 5, 6, 7, 10, 13, 14, 24, 60] {
+                    let (s, _) = update(v.clone(), Event::Resize(w, ht));
+                    for theme in [Theme::TrueColor, Theme::Ansi256, Theme::Plain] {
+                        render(&s, theme);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2197,27 +1792,6 @@ mod tests {
                 assert!(UnicodeWidthStr::width(fit_tail(text, width).as_str()) <= width);
             }
         }
-    }
-
-    #[test]
-    fn plain_theme_clears_all_colors() {
-        let mut s = loaded((80, 24));
-        s.status = Some(crate::state::Status {
-            text: "error".into(),
-            error: true,
-        });
-        assert!(render(&s, Theme::Plain)
-            .content
-            .iter()
-            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset));
-    }
-
-    #[test]
-    fn age_formatting() {
-        assert_eq!(
-            [0, 59, 60, 3599, 3600, 86_399, 86_400, 900_000].map(fmt_age),
-            ["<1m", "<1m", "1m", "59m", "1h", "23h", "1d", "10d"]
-        );
     }
 
     #[test]

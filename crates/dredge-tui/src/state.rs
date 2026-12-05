@@ -1,8 +1,12 @@
 //! The pure state machine: `update(state, event) -> (state, effects)`. No terminal, no I/O, no
 //! engine. Every number shown comes from data the runner fetched from `Engine` and delivered as
 //! an [`Event`]; effects are requests the runner carries out.
+//!
+//! The TUI is folder-first (RFC 0004): it opens on the scan root's folders, largest first, and
+//! every screen answers the same keys. `↵ → l` open, `← h ⌫ Esc` go back, `Tab` shows space by
+//! kind, `i` shows cleanup hints.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use dredge_render::Ink;
 
@@ -20,11 +24,12 @@ pub enum Key {
     Enter,
     Backspace,
     Esc,
+    Tab,
     CtrlC,
     Char(char),
 }
 
-/// One category row, mapped from `Engine::categories`.
+/// One kind (category) row, mapped from `Engine::categories`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cat {
     pub ink: Ink,
@@ -37,7 +42,7 @@ pub struct Cat {
     pub top_bytes: Vec<u64>,
 }
 
-/// Everything the category view shows, from `Engine::categories` and `Engine::run(Volumes)`.
+/// The scan root's totals and kinds, from `Engine::categories` and `Engine::run(Volumes)`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Overview {
     pub path: String,
@@ -49,7 +54,7 @@ pub struct Overview {
     pub label: Option<String>,
     pub fs: Option<String>,
     pub age_secs: u64,
-    /// Non-empty categories only, largest first.
+    /// Non-empty kinds only, largest first.
     pub cats: Vec<Cat>,
 }
 
@@ -62,6 +67,8 @@ pub struct Entry {
     pub bytes: u64,
     pub human: String,
     pub pct_of_parent: Option<f64>,
+    /// What the entry holds by kind, largest first (`Engine::mix_within`). Colors the row's bar.
+    pub mix: Vec<(Ink, u64)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,7 +89,16 @@ pub struct Insight {
     pub suggested_command: String,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// A child of the root while a scan runs: its size so far, and whether that size is final.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Live {
+    pub name: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+    pub done: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
     pub files: u64,
     pub dirs: u64,
@@ -94,9 +110,13 @@ pub struct Progress {
     /// What the scan should reach: the volume's used bytes when the root is a mount point.
     /// `None` means no honest percentage exists, so none is shown.
     pub expected_bytes: Option<u64>,
+    /// The root's largest children so far, largest first. Empty until the root is listed.
+    pub live: Vec<Live>,
+    /// Children of the root not in `live`.
+    pub live_more: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Scan {
     Idle,
     Running(Progress),
@@ -104,10 +124,11 @@ pub enum Scan {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
-    Overview,
-    /// The focused category's top paths.
-    Paths,
+    /// Folders, largest first. Where the TUI opens and where every other view returns.
     Browse,
+    /// Space by kind, each with its largest paths (`Tab`).
+    Kinds,
+    /// Cleanup hints (`i`).
     Insights,
 }
 
@@ -146,7 +167,7 @@ pub struct Level {
     pub offset: usize,
     /// Case-insensitive substring filter on entry names; empty shows everything.
     pub filter: String,
-    /// The folder has a parent Browse can go to, shown as a `../` row above the entries.
+    /// The folder has a parent inside the scan root, shown as a `../` row above the entries.
     pub up: bool,
 }
 
@@ -213,18 +234,9 @@ impl Level {
 pub enum Pending {
     /// Opened a child: push it.
     Push,
-    /// Went above the bottom of the stack (or jumped to an unloaded ancestor): the result
-    /// becomes the whole stack, with the row on the way to `select` selected.
+    /// Went above the bottom of the stack, showed a path in its folder, or reloaded after a
+    /// scan: the result becomes the whole stack, with the row on the way to `select` selected.
     Replace { select: Option<String> },
-}
-
-/// A one-line prompt that takes over the keyboard in Browse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Input {
-    /// `/`: typing edits the current level's filter.
-    Filter,
-    /// `g`: the next key picks a breadcrumb level.
-    Jump,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,19 +246,18 @@ pub struct State {
     /// `None` until loaded, or when there is no snapshot.
     pub overview: Option<Overview>,
     pub loaded: bool,
-    pub focus: usize,
     pub view: View,
-    pub paths_sel: usize,
     pub stack: Vec<Level>,
-    /// View that leaving Browse returns to.
-    pub browse_from: View,
     pub pending: Pending,
-    pub input: Option<Input>,
+    /// `/` owns the keyboard: typing edits the current folder's filter.
+    pub filtering: bool,
+    /// Folder to show again once a finished scan's snapshot is loaded.
+    pub reopen: Option<String>,
+    /// Index into [`State::kind_paths`] of the selected path in Kinds.
+    pub kind_sel: usize,
     pub insights: Option<Vec<Insight>>,
     pub insight_sel: usize,
     pub insight_offset: usize,
-    /// View to return to when insights are toggled off.
-    pub before_insights: View,
     pub scan: Scan,
     pub status: Option<Status>,
     pub help: bool,
@@ -265,6 +276,8 @@ pub const MIN_HEIGHT: u16 = 6;
 pub const INSIGHT_LINES: usize = 3;
 /// Browse row limit passed to the engine (its maximum).
 pub const BROWSE_LIMIT: usize = 1000;
+/// From this height Browse keeps a blank line and the cleanup hint line above the footer.
+pub const HINT_MIN_HEIGHT: u16 = 14;
 
 impl State {
     pub fn new(root: impl Into<String>, size: (u16, u16)) -> State {
@@ -273,17 +286,15 @@ impl State {
             size,
             overview: None,
             loaded: false,
-            focus: 0,
-            view: View::Overview,
-            paths_sel: 0,
+            view: View::Browse,
             stack: Vec::new(),
-            browse_from: View::Overview,
             pending: Pending::Push,
-            input: None,
+            filtering: false,
+            reopen: None,
+            kind_sel: 0,
             insights: None,
             insight_sel: 0,
             insight_offset: 0,
-            before_insights: View::Overview,
             scan: Scan::Idle,
             status: None,
             help: false,
@@ -299,27 +310,52 @@ impl State {
         self.overview.as_ref().map_or(&[], |o| &o.cats)
     }
 
-    pub fn focused(&self) -> Option<&Cat> {
-        self.cats().get(self.focus)
-    }
-
     pub fn scanning(&self) -> bool {
         matches!(self.scan, Scan::Running(_))
     }
 
-    /// Rows available to a plain list (header, sub-title and status line are fixed).
+    /// Rows for a list under one line of text (Kinds, Insights): header, lead and footer are
+    /// fixed.
     pub fn list_rows(&self) -> usize {
         usize::from(self.size.1).saturating_sub(3).max(1)
     }
 
-    /// Rows for browse entries: a plain list minus the column header.
+    /// Rows for browse entries: header, lead, key line, a blank line and the footer are fixed,
+    /// plus the hint line and its gap on a tall enough terminal.
     pub fn browse_rows(&self) -> usize {
-        self.list_rows().saturating_sub(1).max(1)
+        let hint = if self.size.1 >= HINT_MIN_HEIGHT { 2 } else { 0 };
+        usize::from(self.size.1).saturating_sub(5 + hint).max(1)
     }
 
     /// The folder Browse is showing.
     pub fn current(&self) -> Option<&Level> {
         self.stack.last()
+    }
+
+    /// The selectable rows of Kinds: `(kind, path)` index pairs, in screen order.
+    pub fn kind_paths(&self) -> Vec<(usize, usize)> {
+        self.cats()
+            .iter()
+            .enumerate()
+            .flat_map(|(c, cat)| (0..cat.top.len()).map(move |p| (c, p)))
+            .collect()
+    }
+
+    /// The path selected in Kinds.
+    pub fn kind_path(&self) -> Option<&str> {
+        let (c, p) = *self.kind_paths().get(self.kind_sel)?;
+        self.cats().get(c)?.top.get(p).map(String::as_str)
+    }
+
+    /// The largest cleanup hint inside the folder Browse shows, and how many there are.
+    pub fn hint_here(&self) -> Option<(&Insight, usize)> {
+        let here = self
+            .current()
+            .map_or(self.root.as_str(), |l| &l.listing.path);
+        let list = self.insights.as_deref()?;
+        let mut inside = list.iter().filter(|i| Path::new(&i.path).starts_with(here));
+        let first = inside.next()?;
+        Some((first, 1 + inside.count()))
     }
 
     fn insight_slots(&self) -> usize {
@@ -339,26 +375,6 @@ impl State {
             error: false,
         });
     }
-}
-
-/// How many legend columns fit in `width` for these categories (1 to 3). The view and the
-/// state machine share this so Up and Down move by a whole legend row.
-pub fn legend_cols(cats: &[Cat], width: u16) -> usize {
-    let lw = cats
-        .iter()
-        .map(|c| c.ink.label().chars().count())
-        .max()
-        .unwrap_or(0);
-    let hw = cats
-        .iter()
-        .map(|c| c.human.chars().count())
-        .max()
-        .unwrap_or(0);
-    // marker, swatch, space, label, space, size, then three spaces of gutter
-    let colw = 3 + lw + 1 + hw + 3;
-    (usize::from(width) / colw.max(1))
-        .clamp(1, 3)
-        .min(cats.len().max(1))
 }
 
 /// Keep `sel` inside the window of `slots` items starting at `offset`.
@@ -403,6 +419,14 @@ fn is_nav(key: Key) -> bool {
     )
 }
 
+fn is_open(key: Key) -> bool {
+    matches!(key, Key::Enter | Key::Right | Key::Char('l'))
+}
+
+fn is_back(key: Key) -> bool {
+    matches!(key, Key::Left | Key::Char('h') | Key::Backspace | Key::Esc)
+}
+
 pub fn fmt_count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -432,16 +456,29 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
             s.size = (w, h);
             readjust(&mut s);
         }
-        Event::Overview(Ok(o)) => {
+        Event::Overview(Ok(Some(o))) => {
             s.loaded = true;
-            s.overview = o;
-            s.focus = s.focus.min(s.cats().len().saturating_sub(1));
-            if s.overview.is_some() && s.status.as_ref().is_some_and(|st| st.error) {
+            s.overview = Some(o);
+            s.kind_sel = s.kind_sel.min(s.kind_paths().len().saturating_sub(1));
+            if s.status.as_ref().is_some_and(|st| st.error) {
                 s.status = None;
             }
-            // The overview names the top cleanup hint, so fetch hints once it is on screen.
-            if s.overview.is_some() && s.insights.is_none() {
+            // Folders first: show the root (or the folder a finished scan left) right away.
+            if s.stack.is_empty() {
+                let target = s.reopen.clone().unwrap_or_else(|| s.root.clone());
+                open(&mut s, target, Pending::Replace { select: None }, &mut fx);
+            }
+            // The hint line names the top cleanup hint, so fetch hints once folders show.
+            if s.insights.is_none() {
                 fx.push(Effect::Insights);
+            }
+        }
+        Event::Overview(Ok(None)) => {
+            s.loaded = true;
+            s.overview = None;
+            // Nothing to show without a snapshot: take one, the way a first run should.
+            if !s.scanning() {
+                start_scan(&mut s, &mut fx);
             }
         }
         Event::Overview(Err(e)) => {
@@ -449,6 +486,7 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
             s.err(e);
         }
         Event::Browsed(Ok(listing)) => {
+            s.reopen = None;
             let under_root = {
                 let p = Path::new(&listing.path);
                 p != Path::new(&s.root) && p.starts_with(&s.root)
@@ -476,12 +514,18 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
                 }
             }
             s.view = View::Browse;
-            s.input = None;
+            s.filtering = false;
             s.status = None;
         }
         Event::Browsed(Err(e)) => {
             s.pending = Pending::Push;
-            s.err(e);
+            // The folder a scan left is gone from the new snapshot: show the root instead.
+            if s.stack.is_empty() && s.reopen.take().is_some() {
+                let root = s.root.clone();
+                open(&mut s, root, Pending::Replace { select: None }, &mut fx);
+            } else {
+                s.err(e);
+            }
         }
         Event::Insights(Ok(list)) => {
             s.insights = Some(list);
@@ -493,8 +537,8 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
             s.err(e);
         }
         Event::Progress(p) => {
-            // A late update after a cancel must not restart the scan screen.
-            if s.scanning() && s.scan != Scan::Running(p) {
+            // A late update after a cancel must not restart the scan.
+            if s.scanning() {
                 s.scan = Scan::Running(p);
             }
         }
@@ -502,11 +546,13 @@ pub fn update(mut s: State, event: Event) -> (State, Vec<Effect>) {
             s.scan = Scan::Idle;
             match r {
                 Ok(()) => {
-                    // Everything derived from the old snapshot is stale.
+                    // Everything derived from the old snapshot is stale. Come back to the same
+                    // folder once the new snapshot is loaded.
+                    s.reopen = s.current().map(|l| l.listing.path.clone());
                     s.stack.clear();
+                    s.filtering = false;
                     s.insights = None;
-                    s.view = View::Overview;
-                    s.before_insights = View::Overview;
+                    s.view = View::Browse;
                     s.note("scan complete");
                 }
                 Err(e) => s.err(format!("scan failed: {e}")),
@@ -526,18 +572,22 @@ fn readjust(s: &mut State) {
     s.insight_offset = adjust_offset(s.insight_sel, s.insight_offset, slots);
 }
 
+fn start_scan(s: &mut State, fx: &mut Vec<Effect>) {
+    s.scan = Scan::Running(Progress::default());
+    s.status = None;
+    fx.push(Effect::Scan);
+}
+
 fn key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
     if k == Key::CtrlC {
         s.quit = true;
         fx.push(Effect::Quit);
         return;
     }
-    // A prompt owns every other key, so `q` or `?` can be typed into a filter.
-    if let (View::Browse, Some(input)) = (s.view, s.input) {
-        if !s.help {
-            input_key(s, input, k, fx);
-            return;
-        }
+    // The filter prompt owns every other key, so `q` or `?` can be typed into it.
+    if s.filtering && s.view == View::Browse && !s.help {
+        filter_key(s, k);
+        return;
     }
     if k == Key::Char('q') {
         s.quit = true;
@@ -545,82 +595,49 @@ fn key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
         return;
     }
     if s.help {
-        if matches!(k, Key::Char('?') | Key::Esc | Key::Enter | Key::Backspace) {
+        if k == Key::Char('?') || k == Key::Enter || is_back(k) {
             s.help = false;
         }
         return;
     }
     match k {
-        Key::Char('?') => {
-            s.help = true;
-            return;
-        }
+        Key::Char('?') => s.help = true,
         Key::Char('r') => {
             if s.scanning() {
                 s.note("a scan is already running");
             } else {
-                s.scan = Scan::Running(Progress::default());
-                s.status = None;
-                fx.push(Effect::Scan);
+                start_scan(s, fx);
             }
-            return;
         }
-        Key::Char('i') => {
-            toggle_insights(s, fx);
-            return;
-        }
-        Key::Char('y') => {
-            copy(s, fx);
-            return;
-        }
-        _ => {}
-    }
-    match s.view {
-        View::Overview => overview_key(s, k, fx),
-        View::Paths => paths_key(s, k, fx),
-        View::Browse => browse_key(s, k, fx),
-        View::Insights => insights_key(s, k, fx),
+        Key::Char('i') => toggle(s, View::Insights, fx),
+        Key::Tab => toggle(s, View::Kinds, fx),
+        Key::Char('y') => copy(s, fx),
+        _ => match s.view {
+            View::Browse => browse_key(s, k, fx),
+            View::Kinds => kinds_key(s, k, fx),
+            View::Insights => insights_key(s, k, fx),
+        },
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// Paths and the browse stack
-
-/// The breadcrumb for `path`: the scan root, then one entry per folder below it. A path
-/// outside the root is a single crumb.
-pub fn crumbs(root: &str, path: &str) -> Vec<String> {
-    match Path::new(path).strip_prefix(root) {
-        Ok(rest) => {
-            let mut out = vec![root.to_string()];
-            let mut cur = PathBuf::from(root);
-            for c in rest.components() {
-                cur.push(c);
-                out.push(cur.to_string_lossy().into_owned());
-            }
-            out
-        }
-        Err(_) => vec![path.to_string()],
-    }
-}
+// The browse stack
 
 fn open(s: &mut State, path: String, pending: Pending, fx: &mut Vec<Effect>) {
     s.pending = pending;
-    s.input = None;
+    s.filtering = false;
     fx.push(Effect::Browse(path));
 }
 
-/// Leave Browse for the view it was entered from.
-fn leave(s: &mut State) {
-    s.stack.clear();
-    s.input = None;
-    s.view = s.browse_from;
-    if s.view == View::Insights && s.before_insights == View::Browse {
-        s.before_insights = View::Overview;
-    }
+/// Browse is at the scan root, or has nothing loaded yet.
+fn at_root(s: &State) -> bool {
+    s.current().is_none_or(|l| {
+        s.stack.len() == 1 && !l.up && Path::new(&l.listing.path) == Path::new(&s.root)
+    })
 }
 
-/// One level up. Above the folder Browse was entered at, load its parent and select the
-/// folder we left, until the scan root; above the root, leave Browse.
+/// One level up. Above the bottom of the stack, load the parent and select the folder we
+/// left, until the scan root.
 fn go_up(s: &mut State, fx: &mut Vec<Effect>) {
     s.status = None;
     if s.stack.len() > 1 {
@@ -628,7 +645,6 @@ fn go_up(s: &mut State, fx: &mut Vec<Effect>) {
         return;
     }
     let Some(cur) = s.current().map(|l| l.listing.path.clone()) else {
-        leave(s);
         return;
     };
     let p = Path::new(&cur);
@@ -636,39 +652,40 @@ fn go_up(s: &mut State, fx: &mut Vec<Effect>) {
         if let Some(parent) = p.parent() {
             let parent = parent.to_string_lossy().into_owned();
             open(s, parent, Pending::Replace { select: Some(cur) }, fx);
-            return;
         }
     }
-    leave(s);
 }
 
-/// Go to breadcrumb level `idx` (0 is the scan root). Levels still on the stack are
-/// restored as they were left; levels above the stack are loaded.
-fn jump(s: &mut State, idx: usize, fx: &mut Vec<Effect>) {
+/// `~`: back to the scan root, restored as it was left when it is still on the stack.
+fn go_root(s: &mut State, fx: &mut Vec<Effect>) {
     let Some(cur) = s.current().map(|l| l.listing.path.clone()) else {
         return;
     };
-    let cs = crumbs(&s.root, &cur);
-    let Some(target) = cs.get(idx).cloned() else {
-        s.note(format!(
-            "no level {}: the breadcrumb has {}",
-            idx + 1,
-            cs.len()
-        ));
-        return;
-    };
-    if Path::new(&target) == Path::new(&cur) {
+    if Path::new(&cur) == Path::new(&s.root) {
         return;
     }
     s.status = None;
     if let Some(pos) = s
         .stack
         .iter()
-        .position(|l| Path::new(&l.listing.path) == Path::new(&target))
+        .position(|l| Path::new(&l.listing.path) == Path::new(&s.root))
     {
         s.stack.truncate(pos + 1);
     } else {
-        open(s, target, Pending::Replace { select: Some(cur) }, fx);
+        let root = s.root.clone();
+        open(s, root, Pending::Replace { select: Some(cur) }, fx);
+    }
+}
+
+/// Show `path` selected inside its folder, so `←` keeps going up from there.
+fn reveal(s: &mut State, path: String, fx: &mut Vec<Effect>) {
+    let parent = Path::new(&path)
+        .parent()
+        .filter(|p| p.starts_with(&s.root))
+        .map(|p| p.to_string_lossy().into_owned());
+    match parent {
+        Some(parent) => open(s, parent, Pending::Replace { select: Some(path) }, fx),
+        None => open(s, path, Pending::Push, fx),
     }
 }
 
@@ -687,70 +704,66 @@ fn move_cursor(s: &mut State, k: Key) {
     }
 }
 
-fn input_key(s: &mut State, input: Input, k: Key, fx: &mut Vec<Effect>) {
-    match input {
-        Input::Filter => match k {
-            Key::Enter => s.input = None,
-            Key::Esc => {
-                if let Some(l) = s.stack.last_mut() {
-                    l.filter.clear();
-                }
-                reset_cursor(s);
-                s.input = None;
-            }
-            Key::Backspace => {
-                if let Some(l) = s.stack.last_mut() {
-                    l.filter.pop();
-                }
-                reset_cursor(s);
-            }
-            Key::Char(c) if !c.is_control() => {
-                if let Some(l) = s.stack.last_mut() {
-                    l.filter.push(c);
-                }
-                reset_cursor(s);
-            }
-            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End => {
-                move_cursor(s, k);
-            }
-            _ => {}
-        },
-        Input::Jump => {
-            s.input = None;
-            match k {
-                Key::Char(d @ '1'..='9') => jump(s, d as usize - '1' as usize, fx),
-                Key::Char('~') => jump(s, 0, fx),
-                _ => {}
-            }
+fn clear_filter(s: &mut State) {
+    if let Some(l) = s.stack.last_mut() {
+        l.filter.clear();
+    }
+    reset_cursor(s);
+}
+
+fn filter_key(s: &mut State, k: Key) {
+    match k {
+        Key::Enter => s.filtering = false,
+        Key::Esc => {
+            clear_filter(s);
+            s.filtering = false;
         }
+        Key::Backspace => {
+            if let Some(l) = s.stack.last_mut() {
+                l.filter.pop();
+            }
+            reset_cursor(s);
+        }
+        Key::Char(c) if !c.is_control() => {
+            if let Some(l) = s.stack.last_mut() {
+                l.filter.push(c);
+            }
+            reset_cursor(s);
+        }
+        Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Home | Key::End => {
+            move_cursor(s, k);
+        }
+        _ => {}
     }
 }
 
-fn toggle_insights(s: &mut State, fx: &mut Vec<Effect>) {
-    if s.view == View::Insights {
-        s.view = s.before_insights;
+/// `Tab` and `i`: show the view, or go back to Browse when it is already showing.
+fn toggle(s: &mut State, view: View, fx: &mut Vec<Effect>) {
+    s.filtering = false;
+    if s.view == view {
+        s.view = View::Browse;
         return;
     }
     if s.overview.is_none() {
-        s.note("no snapshot yet: press r to scan");
+        s.note(if s.scanning() {
+            "the first scan is still running"
+        } else {
+            "no snapshot yet: press r to scan"
+        });
         return;
     }
-    s.before_insights = s.view;
-    s.view = View::Insights;
-    if s.insights.is_none() {
+    s.status = None;
+    s.view = view;
+    if view == View::Insights && s.insights.is_none() {
         fx.push(Effect::Insights);
     }
 }
 
-/// `y`: the selected path in Paths and Browse, the selected command in Insights.
+/// `y`: the selected path in Browse and Kinds, the selected command in Insights.
 fn copy(s: &mut State, fx: &mut Vec<Effect>) {
     let path = match s.view {
-        View::Insights => return copy_command(s, fx),
-        View::Overview => {
-            s.note("y copies a path in a list, or a command in insights (i)");
-            return;
-        }
-        View::Paths => s.focused().and_then(|c| c.top.get(s.paths_sel)).cloned(),
+        View::Insights => return copy_insight(s, s.insight_sel, fx),
+        View::Kinds => s.kind_path().map(str::to_string),
         View::Browse => s
             .current()
             .and_then(Level::selected)
@@ -767,10 +780,6 @@ fn copy(s: &mut State, fx: &mut Vec<Effect>) {
         }
         None => s.note("nothing selected"),
     }
-}
-
-fn copy_command(s: &mut State, fx: &mut Vec<Effect>) {
-    copy_insight(s, s.insight_sel, fx);
 }
 
 fn copy_insight(s: &mut State, idx: usize, fx: &mut Vec<Effect>) {
@@ -791,80 +800,26 @@ fn copy_insight(s: &mut State, idx: usize, fx: &mut Vec<Effect>) {
     }
 }
 
-/// `c` on the overview: the command of the top cleanup hint, the one the overview shows.
-fn copy_top_command(s: &mut State, fx: &mut Vec<Effect>) {
-    match s.insights.as_deref() {
-        None if s.overview.is_none() => s.note("no snapshot yet: press r to scan"),
-        None => s.note("cleanup hints are still loading"),
-        Some([]) => s.note("no cleanup hints for this path"),
-        Some(_) => copy_insight(s, 0, fx),
-    }
-}
-
-fn overview_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
-    if s.scanning() && k == Key::Esc {
-        s.scan = Scan::Idle;
-        s.note("scan cancelled; the last snapshot is unchanged");
-        fx.push(Effect::CancelScan);
-        return;
-    }
-    if k == Key::Char('c') {
-        return copy_top_command(s, fx);
-    }
-    if k == Key::Char('b') {
-        if s.overview.is_none() {
-            s.note("no snapshot yet: press r to scan");
+fn browse_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
+    // Esc peels one thing at a time: the filter, then the running scan at the root, then a
+    // folder level.
+    if k == Key::Esc {
+        if s.current().is_some_and(|l| !l.filter.is_empty()) {
+            return clear_filter(s);
+        }
+        if s.scanning() && at_root(s) {
+            s.scan = Scan::Idle;
+            s.note(if s.overview.is_some() {
+                "scan cancelled; the last snapshot is unchanged"
+            } else {
+                "scan cancelled: press r to scan"
+            });
+            fx.push(Effect::CancelScan);
             return;
         }
-        s.browse_from = View::Overview;
-        s.stack.clear();
-        let root = s.root.clone();
-        open(s, root, Pending::Push, fx);
-        return;
     }
-    let n = s.cats().len();
-    if n == 0 {
-        return;
-    }
-    let cols = legend_cols(s.cats(), s.size.0);
     match k {
-        Key::Left | Key::Char('h') => s.focus = (s.focus + n - 1) % n,
-        Key::Right | Key::Char('l') => s.focus = (s.focus + 1) % n,
-        Key::Up | Key::Char('k') => s.focus = s.focus.saturating_sub(cols),
-        Key::Down | Key::Char('j') => s.focus = (s.focus + cols).min(n - 1),
-        Key::Home => s.focus = 0,
-        Key::End => s.focus = n - 1,
-        Key::Enter => {
-            if s.focused().is_some_and(|c| !c.top.is_empty()) {
-                s.paths_sel = 0;
-                s.view = View::Paths;
-            } else {
-                s.note("nothing to drill into for this category");
-            }
-        }
-        _ => {}
-    }
-}
-
-fn paths_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
-    let len = s.focused().map_or(0, |c| c.top.len());
-    match k {
-        Key::Enter | Key::Right | Key::Char('l') => {
-            if let Some(p) = s.focused().and_then(|c| c.top.get(s.paths_sel)).cloned() {
-                s.browse_from = View::Paths;
-                s.stack.clear();
-                open(s, p, Pending::Push, fx);
-            }
-        }
-        Key::Backspace | Key::Esc | Key::Left | Key::Char('h') => s.view = View::Overview,
-        k if is_nav(k) => s.paths_sel = step(s.paths_sel, len, k, 1),
-        _ => {}
-    }
-}
-
-fn browse_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
-    match k {
-        Key::Enter | Key::Right | Key::Char('l') => {
+        k if is_open(k) => {
             if s.current().is_some_and(Level::on_up) {
                 return go_up(s, fx);
             }
@@ -877,27 +832,29 @@ fn browse_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
                 s.note("a file, so there is nothing to open: y copies its path");
             }
         }
-        Key::Backspace | Key::Left | Key::Char('h') => go_up(s, fx),
-        Key::Esc => {
-            if s.current().is_some_and(|l| !l.filter.is_empty()) {
-                if let Some(l) = s.stack.last_mut() {
-                    l.filter.clear();
-                }
-                reset_cursor(s);
-            } else {
-                leave(s);
+        k if is_back(k) => go_up(s, fx),
+        Key::Char('/') if s.current().is_some() => {
+            s.filtering = true;
+            s.status = None;
+        }
+        Key::Char('~') => go_root(s, fx),
+        k if is_nav(k) => move_cursor(s, k),
+        _ => {}
+    }
+}
+
+fn kinds_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
+    match k {
+        k if is_open(k) => {
+            if let Some(p) = s.kind_path().map(str::to_string) {
+                reveal(s, p, fx);
             }
         }
-        Key::Char('/') => {
-            s.input = Some(Input::Filter);
-            s.status = None;
+        k if is_back(k) => s.view = View::Browse,
+        k if is_nav(k) => {
+            let len = s.kind_paths().len();
+            s.kind_sel = step(s.kind_sel, len, k, s.list_rows());
         }
-        Key::Char('g') => {
-            s.input = Some(Input::Jump);
-            s.status = None;
-        }
-        Key::Char('~') => jump(s, 0, fx),
-        k if is_nav(k) => move_cursor(s, k),
         _ => {}
     }
 }
@@ -906,8 +863,7 @@ fn insights_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
     let len = s.insights.as_ref().map_or(0, Vec::len);
     let slots = s.insight_slots();
     match k {
-        // Show the insight's path inside its folder, so ← keeps going up from there.
-        Key::Enter | Key::Right | Key::Char('l') => {
+        k if is_open(k) => {
             let Some(path) = s
                 .insights
                 .as_ref()
@@ -916,18 +872,9 @@ fn insights_key(s: &mut State, k: Key, fx: &mut Vec<Effect>) {
             else {
                 return;
             };
-            s.browse_from = View::Insights;
-            s.stack.clear();
-            let parent = Path::new(&path)
-                .parent()
-                .filter(|p| p.starts_with(&s.root))
-                .map(|p| p.to_string_lossy().into_owned());
-            match parent {
-                Some(parent) => open(s, parent, Pending::Replace { select: Some(path) }, fx),
-                None => open(s, path, Pending::Push, fx),
-            }
+            reveal(s, path, fx);
         }
-        Key::Backspace | Key::Esc | Key::Left | Key::Char('h') => s.view = s.before_insights,
+        k if is_back(k) => s.view = View::Browse,
         k if is_nav(k) => {
             s.insight_sel = step(s.insight_sel, len, k, slots);
             s.insight_offset = adjust_offset(s.insight_sel, s.insight_offset, slots);
@@ -952,7 +899,7 @@ mod tests {
         }
     }
 
-    pub(crate) fn overview() -> Overview {
+    fn overview() -> Overview {
         Overview {
             path: "/data".into(),
             used_bytes: 600,
@@ -974,14 +921,15 @@ mod tests {
         }
     }
 
-    fn entry(name: &str, dir: bool) -> Entry {
+    fn entry_at(dir: &str, name: &str, is_dir: bool) -> Entry {
         Entry {
             name: name.into(),
-            path: format!("/data/proj/node_modules/{name}"),
-            is_dir: dir,
+            path: format!("{dir}/{name}"),
+            is_dir,
             bytes: 10,
             human: "10 B".into(),
             pct_of_parent: Some(5.0),
+            mix: vec![(Ink::Developer, 10)],
         }
     }
 
@@ -990,8 +938,17 @@ mod tests {
             path: path.into(),
             human: "1 KiB".into(),
             entries: (0..n)
-                .map(|i| entry(&format!("e{i}"), i % 2 == 0))
+                .map(|i| entry_at(path, &format!("e{i}"), i % 2 == 0))
                 .collect(),
+            remaining: 0,
+        }
+    }
+
+    fn dir(path: &str, names: &[&str]) -> Listing {
+        Listing {
+            path: path.into(),
+            human: "1 KiB".into(),
+            entries: names.iter().map(|n| entry_at(path, n, true)).collect(),
             remaining: 0,
         }
     }
@@ -1001,18 +958,10 @@ mod tests {
             .map(|i| Insight {
                 human: "1 GiB".into(),
                 message: format!("m{i}"),
-                path: format!("/p{i}"),
-                suggested_command: format!("rm -rf /p{i}"),
+                path: format!("/data/p{i}"),
+                suggested_command: format!("rm -rf /data/p{i}"),
             })
             .collect()
-    }
-
-    fn loaded() -> State {
-        let (s, _) = update(
-            State::new("/data", (80, 24)),
-            Event::Overview(Ok(Some(overview()))),
-        );
-        s
     }
 
     fn press(s: State, k: Key) -> (State, Vec<Effect>) {
@@ -1026,503 +975,185 @@ mod tests {
         s
     }
 
-    #[test]
-    fn overview_focus_wraps_left_right_and_clamps_up_down() {
-        let s = loaded();
-        assert_eq!(s.focus, 0);
-        let s = press(s, Key::Left).0;
-        assert_eq!(s.focus, 2, "left wraps to the last category");
-        let s = press(s, Key::Right).0;
-        assert_eq!(s.focus, 0, "right wraps to the first");
-        let s = press(s, Key::Char('l')).0;
-        assert_eq!(s.focus, 1);
-        let s = press(s, Key::Char('h')).0;
-        assert_eq!(s.focus, 0);
-        // 80 columns fit 3 legend columns for three short labels: down clamps at the end.
-        let s = press(s, Key::Down).0;
-        assert_eq!(s.focus, 2);
-        let s = press(s, Key::Char('j')).0;
-        assert_eq!(s.focus, 2);
-        let s = press(s, Key::Up).0;
-        assert_eq!(s.focus, 0);
-        let s = press(s, Key::Char('k')).0;
-        assert_eq!(s.focus, 0);
-        assert_eq!(press(s, Key::End).0.focus, 2);
+    fn browsed(s: State, l: Listing) -> State {
+        update(s, Event::Browsed(Ok(l))).0
+    }
+
+    fn loaded() -> State {
+        update(
+            State::new("/data", (80, 24)),
+            Event::Overview(Ok(Some(overview()))),
+        )
+        .0
+    }
+
+    /// The snapshot loaded and the root's folders on screen.
+    fn home() -> State {
+        browsed(loaded(), listing("/data", 6))
     }
 
     #[test]
-    fn narrow_legend_moves_one_row_per_down() {
-        let (s, _) = update(loaded(), Event::Resize(24, 10));
-        assert_eq!(legend_cols(s.cats(), s.size.0), 1);
-        assert_eq!(press(s, Key::Down).0.focus, 1);
+    fn opens_on_the_roots_folders_and_fetches_hints() {
+        let s = State::new("/data", (80, 24));
+        assert_eq!(s.view, View::Browse);
+        let (s, fx) = update(s, Event::Overview(Ok(Some(overview()))));
+        assert_eq!(
+            fx,
+            vec![Effect::Browse("/data".into()), Effect::Insights],
+            "folders first, then hints"
+        );
+        let s = browsed(s, listing("/data", 3));
+        assert_eq!(s.stack.len(), 1);
+        assert!(!s.stack[0].up_row(), "no ../ above the scan root");
+        assert_eq!(s.stack[0].sel, 0);
+    }
+
+    #[test]
+    fn no_snapshot_starts_a_scan_by_itself() {
+        let (s, fx) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
+        assert_eq!(fx, vec![Effect::Scan]);
+        assert!(s.scanning());
+        // Esc cancels it; there is nothing else to go back to.
+        let (s, fx) = press(s, Key::Esc);
+        assert_eq!(fx, vec![Effect::CancelScan]);
+        assert!(!s.scanning());
+        assert!(s.status.unwrap().text.contains("press r"));
     }
 
     #[test]
     fn quit_keys() {
         for k in [Key::Char('q'), Key::CtrlC] {
-            let (s, fx) = press(loaded(), k);
+            let (s, fx) = press(home(), k);
             assert!(s.quit);
-            assert_eq!(fx, vec![Effect::Quit]);
-        }
-        // Quit works in every view and under help.
-        for pre in [vec![Key::Char('i')], vec![Key::Enter], vec![Key::Char('?')]] {
-            let (_, fx) = press(keys(loaded(), &pre), Key::Char('q'));
             assert_eq!(fx, vec![Effect::Quit]);
         }
     }
 
     #[test]
     fn help_toggles_and_swallows_other_keys() {
-        let s = press(loaded(), Key::Char('?')).0;
+        let s = press(home(), Key::Char('?')).0;
         assert!(s.help);
-        let (s, fx) = press(s, Key::Right);
-        assert!(s.help && s.focus == 0 && fx.is_empty());
-        let (s, fx) = press(s, Key::Char('r'));
-        assert!(s.help && fx.is_empty() && !s.scanning());
-        assert!(!press(s.clone(), Key::Char('?')).0.help);
-        assert!(!press(s, Key::Esc).0.help);
-    }
-
-    #[test]
-    fn enter_opens_paths_then_browse_and_backs_out_level_by_level() {
-        let s = loaded();
         let (s, fx) = press(s, Key::Enter);
-        assert_eq!(s.view, View::Paths);
-        assert!(fx.is_empty());
-        let (s, fx) = press(s, Key::Down);
-        assert_eq!(s.paths_sel, 1);
-        assert!(fx.is_empty());
-        let (s, fx) = press(s, Key::Enter);
-        assert_eq!(fx, vec![Effect::Browse("/data/proj/target".into())]);
-        let (s, _) = update(s, Event::Browsed(Ok(listing("/data/proj/target", 4))));
-        assert_eq!((s.view, s.stack.len()), (View::Browse, 1));
-        // entries alternate dir, file, dir, file: Enter on a dir drills
-        let (s, fx) = press(s, Key::Enter);
-        assert_eq!(
-            fx,
-            vec![Effect::Browse("/data/proj/node_modules/e0".into())]
-        );
-        let (s, _) = update(
-            s,
-            Event::Browsed(Ok(listing("/data/proj/node_modules/e0", 2))),
-        );
-        assert_eq!(s.stack.len(), 2);
-        // a file does not drill
-        let s = press(s, Key::Down).0;
-        let (s, fx) = press(s, Key::Enter);
-        assert!(fx.is_empty());
-        assert!(s.status.as_ref().unwrap().text.contains("a file"));
-        // back out: one browse level, then Esc leaves Browse for Paths, then Overview
-        let s = press(s, Key::Backspace).0;
-        assert_eq!((s.view, s.stack.len()), (View::Browse, 1));
+        assert!(!s.help && fx.is_empty());
+        let s = press(s, Key::Char('?')).0;
+        let (s, fx) = press(s, Key::Char('i'));
+        assert!(s.help && fx.is_empty() && s.view == View::Browse);
         let s = press(s, Key::Esc).0;
-        assert_eq!((s.view, s.stack.len()), (View::Paths, 0));
-        let s = press(s, Key::Backspace).0;
-        assert_eq!(s.view, View::Overview);
-        // Esc on the overview does nothing
-        let s = press(s, Key::Esc).0;
-        assert_eq!(s.view, View::Overview);
+        assert!(!s.help);
     }
 
     #[test]
-    fn enter_on_category_without_paths_stays_put() {
-        let s = keys(loaded(), &[Key::End]);
-        let (s, fx) = press(s, Key::Enter);
-        assert_eq!(s.view, View::Overview);
-        assert!(fx.is_empty());
-        assert!(s.status.is_some());
-    }
-
-    #[test]
-    fn browse_list_selection_clamps_and_scrolls() {
-        let (s, _) = update(loaded(), Event::Browsed(Ok(listing("/x", 100))));
-        let rows = s.browse_rows();
-        assert_eq!(rows, 20);
-        let s = press(s, Key::Up).0;
-        assert_eq!(s.stack[0].sel, 0);
-        let s = keys(s, &[Key::Down; 30]);
-        let l = &s.stack[0];
-        assert_eq!(l.sel, 30);
-        assert!(l.offset <= l.sel && l.sel < l.offset + rows);
-        assert_eq!(l.offset, 30 + 1 - rows);
-        let s = press(s, Key::End).0;
-        assert_eq!(s.stack[0].sel, 99);
-        assert_eq!(s.stack[0].offset, 99 + 1 - rows);
-        let s = keys(s, &[Key::Down, Key::Char('j')]);
-        assert_eq!(s.stack[0].sel, 99, "clamped at the end");
-        let s = press(s, Key::PageUp).0;
-        assert_eq!(s.stack[0].sel, 99 - rows);
-        let s = press(s, Key::Home).0;
-        assert_eq!((s.stack[0].sel, s.stack[0].offset), (0, 0));
-    }
-
-    #[test]
-    fn resize_keeps_selection_visible() {
-        let (s, _) = update(loaded(), Event::Browsed(Ok(listing("/x", 100))));
-        let s = press(s, Key::End).0;
-        let (s, _) = update(s, Event::Resize(80, 8));
-        let l = &s.stack[0];
-        assert!(l.sel >= l.offset && l.sel < l.offset + s.browse_rows());
-    }
-
-    #[test]
-    fn insights_toggle_loads_once_and_returns() {
-        let s = loaded();
-        let (s, fx) = press(s, Key::Char('i'));
-        assert_eq!((s.view, fx), (View::Insights, vec![Effect::Insights]));
-        let (s, _) = update(s, Event::Insights(Ok(insights())));
-        let (s, fx) = press(s, Key::Char('i'));
-        assert_eq!((s.view, fx), (View::Overview, vec![]));
-        let (s, fx) = press(s, Key::Char('i'));
-        assert_eq!(
-            (s.view, fx),
-            (View::Insights, vec![]),
-            "cached: no second fetch"
-        );
-        let s = press(s, Key::Esc).0;
-        assert_eq!(s.view, View::Overview);
-    }
-
-    #[test]
-    fn insights_return_to_the_view_they_came_from() {
-        let s = keys(loaded(), &[Key::Enter]);
-        assert_eq!(s.view, View::Paths);
-        let s = keys(s, &[Key::Char('i'), Key::Char('i')]);
-        assert_eq!(s.view, View::Paths);
-    }
-
-    #[test]
-    fn y_refuses_commands_with_control_characters() {
-        let mut list = insights();
-        list[0].suggested_command = "rm -rf '/p\x1b]52;c;AAAA\x07'".into();
-        let (s, _) = press(loaded(), Key::Char('i'));
-        let (s, _) = update(s, Event::Insights(Ok(list)));
-        let (s, fx) = press(s, Key::Char('y'));
-        assert!(fx.is_empty(), "{fx:?}");
-        let text = &s.status.as_ref().unwrap().text;
-        assert!(text.contains("not copied"), "{text}");
-        assert!(text.chars().all(|c| !c.is_control()), "{text:?}");
-    }
-
-    #[test]
-    fn y_copies_only_the_selected_insights_command() {
-        let s = loaded();
-        let (s, _) = press(s, Key::Char('i'));
-        let (s, _) = update(s, Event::Insights(Ok(insights())));
-        let s = press(s, Key::Down).0;
-        let (s, fx) = press(s, Key::Char('y'));
-        assert_eq!(fx, vec![Effect::CopyText("rm -rf /p1".into())]);
-        assert!(s.status.as_ref().unwrap().text.contains("rm -rf /p1"));
-        // nothing ever executes: copying and browsing are the only effects here
-        for k in [Key::Char('y'), Key::Enter, Key::Right, Key::Down, Key::Up] {
-            let (_, fx) = press(s.clone(), k);
-            assert!(
-                fx.iter()
-                    .all(|e| matches!(e, Effect::CopyText(_) | Effect::Browse(_))),
-                "{k:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn y_outside_insights_or_with_none_copies_nothing() {
-        let (s, fx) = press(loaded(), Key::Char('y'));
-        assert!(fx.is_empty() && s.status.is_some());
-        let s = press(loaded(), Key::Char('i')).0;
-        let (s, _) = update(s, Event::Insights(Ok(vec![])));
-        let (s, fx) = press(s, Key::Char('y'));
-        assert!(fx.is_empty());
-        assert_eq!(s.status.unwrap().text, "no insight selected");
-    }
-
-    #[test]
-    fn insight_selection_scrolls_by_whole_items() {
-        let many: Vec<Insight> = (0..20)
-            .map(|i| Insight {
-                human: "1 B".into(),
-                message: format!("m{i}"),
-                path: "/p".into(),
-                suggested_command: "x".into(),
-            })
-            .collect();
-        let s = press(loaded(), Key::Char('i')).0;
-        let (s, _) = update(s, Event::Insights(Ok(many)));
-        let slots = s.list_rows() / INSIGHT_LINES;
-        let s = keys(s, &[Key::Down; 12]);
-        assert_eq!(s.insight_sel, 12);
-        assert_eq!(s.insight_offset, 12 + 1 - slots);
-    }
-
-    #[test]
-    fn r_starts_a_scan_once() {
-        let (s, fx) = press(loaded(), Key::Char('r'));
-        assert_eq!(fx, vec![Effect::Scan]);
-        assert!(s.scanning());
-        let (s, fx) = press(s, Key::Char('r'));
-        assert!(fx.is_empty());
-        assert_eq!(s.status.as_ref().unwrap().text, "a scan is already running");
-    }
-
-    #[test]
-    fn no_snapshot_offers_scan_and_ignores_navigation() {
-        let (s, _) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
-        assert!(s.loaded && s.overview.is_none());
-        for k in [
-            Key::Left,
-            Key::Right,
-            Key::Up,
-            Key::Down,
-            Key::Enter,
-            Key::Home,
-            Key::End,
-        ] {
-            let (s2, fx) = press(s.clone(), k);
-            assert!(fx.is_empty());
-            assert_eq!(s2.view, View::Overview);
-        }
-        let (s, fx) = press(s, Key::Char('i'));
-        assert_eq!(s.view, View::Overview);
-        assert!(fx.is_empty());
-        let (_, fx) = press(s, Key::Char('r'));
-        assert_eq!(fx, vec![Effect::Scan]);
-    }
-
-    #[test]
-    fn progress_and_scan_done() {
-        let s = press(loaded(), Key::Char('r')).0;
-        let p = Progress {
-            files: 5,
-            dirs: 1,
-            bytes: 9,
-            ..Progress::default()
-        };
-        let (s, _) = update(s, Event::Progress(p));
-        assert_eq!(s.scan, Scan::Running(p));
-        let s = keys(s, &[Key::Enter]);
-        let (s, _) = update(s, Event::Browsed(Ok(listing("/x", 2))));
-        let (s, _) = update(s, Event::ScanDone(Ok(())));
-        assert_eq!(s.scan, Scan::Idle);
-        assert!(s.stack.is_empty() && s.insights.is_none());
-        assert_eq!(s.view, View::Overview);
-        let (s, _) = update(s, Event::ScanDone(Err("boom".into())));
-        let st = s.status.unwrap();
-        assert!(st.error && st.text.contains("boom"));
-    }
-
-    #[test]
-    fn engine_errors_become_status_not_crashes() {
-        let (s, _) = update(loaded(), Event::Browsed(Err("gone".into())));
-        assert_eq!(s.view, View::Overview);
-        assert!(s.status.as_ref().unwrap().error);
-        let (s, _) = update(s, Event::Overview(Err("bad".into())));
-        assert!(s.loaded && s.overview.is_some(), "old data is kept");
-        let s = press(s, Key::Char('i')).0;
-        let (s, _) = update(s, Event::Insights(Err("nope".into())));
-        assert_eq!(s.insights, Some(vec![]));
-    }
-
-    #[test]
-    fn reload_clamps_focus_and_handles_empty() {
-        let mut s = loaded();
-        s.focus = 2;
-        let mut o = overview();
-        o.cats.truncate(1);
-        let (s, _) = update(s, Event::Overview(Ok(Some(o))));
-        assert_eq!(s.focus, 0);
-        let mut empty = overview();
-        empty.cats.clear();
-        let (s, _) = update(s, Event::Overview(Ok(Some(empty))));
-        assert_eq!(s.focus, 0);
-        for k in [
-            Key::Left,
-            Key::Right,
-            Key::Up,
-            Key::Down,
-            Key::Enter,
-            Key::End,
-        ] {
-            assert_eq!(press(s.clone(), k).0.focus, 0);
-        }
-    }
-
-    #[test]
-    fn every_key_in_every_view_is_safe() {
-        let all = [
-            Key::Left,
-            Key::Right,
-            Key::Up,
-            Key::Down,
-            Key::PageUp,
-            Key::PageDown,
-            Key::Home,
-            Key::End,
-            Key::Enter,
-            Key::Backspace,
-            Key::Esc,
-            Key::Char('h'),
-            Key::Char('j'),
-            Key::Char('k'),
-            Key::Char('l'),
-            Key::Char('i'),
-            Key::Char('y'),
-            Key::Char('r'),
-            Key::Char('?'),
-            Key::Char('z'),
-            Key::Char('b'),
-            Key::Char('c'),
-            Key::Char('/'),
-            Key::Char('g'),
-            Key::Char('~'),
-            Key::Char('1'),
-            Key::Char('9'),
-        ];
-        let views: Vec<State> = {
-            let o = loaded();
-            let paths = press(o.clone(), Key::Enter).0;
-            let (browse, _) = update(paths.clone(), Event::Browsed(Ok(listing("/x", 5))));
-            let (ins, _) = update(
-                press(o.clone(), Key::Char('i')).0,
-                Event::Insights(Ok(insights())),
-            );
-            let empty_browse = update(paths.clone(), Event::Browsed(Ok(listing("/x", 0)))).0;
-            let (nosnap, _) = update(State::new("/d", (80, 24)), Event::Overview(Ok(None)));
-            let filtering = press(browse.clone(), Key::Char('/')).0;
-            let jumping = press(browse.clone(), Key::Char('g')).0;
-            let scanning = press(o.clone(), Key::Char('r')).0;
-            vec![
-                scanning,
-                o,
-                paths,
-                browse,
-                ins,
-                empty_browse,
-                nosnap,
-                filtering,
-                jumping,
-            ]
-        };
-        for v in views {
-            for k in all {
-                let (_, fx) = press(v.clone(), k);
-                for e in fx {
-                    assert!(matches!(
-                        e,
-                        Effect::Browse(_)
-                            | Effect::Scan
-                            | Effect::CancelScan
-                            | Effect::Insights
-                            | Effect::CopyText(_)
-                    ));
-                }
+    fn open_and_back_use_the_same_keys_everywhere() {
+        for open_key in [Key::Enter, Key::Right, Key::Char('l')] {
+            let (s, fx) = press(home(), open_key);
+            assert_eq!(fx, vec![Effect::Browse("/data/e0".into())]);
+            let s = browsed(s, listing("/data/e0", 2));
+            assert_eq!(s.stack.len(), 2);
+            for back in [Key::Left, Key::Char('h'), Key::Backspace, Key::Esc] {
+                let (b, fx) = press(s.clone(), back);
+                assert!(fx.is_empty());
+                assert_eq!(b.stack.len(), 1, "{back:?}");
             }
         }
     }
 
-    /// A listing at `path` whose children are `names` (folders), largest first.
-    fn dir(path: &str, names: &[&str]) -> Listing {
-        Listing {
-            path: path.into(),
-            human: "1 KiB".into(),
-            entries: names
-                .iter()
-                .map(|n| Entry {
-                    name: n.to_string(),
-                    path: format!("{path}/{n}"),
-                    is_dir: true,
-                    bytes: 10,
-                    human: "10 B".into(),
-                    pct_of_parent: Some(10.0),
-                })
-                .collect(),
-            remaining: 0,
+    #[test]
+    fn back_stops_at_the_scan_root() {
+        let s = home();
+        for k in [Key::Left, Key::Esc, Key::Backspace] {
+            let (b, fx) = press(s.clone(), k);
+            assert!(fx.is_empty() && !b.quit);
+            assert_eq!(b.stack, s.stack);
         }
     }
 
-    fn browsed(s: State, l: Listing) -> State {
-        update(s, Event::Browsed(Ok(l))).0
+    #[test]
+    fn a_file_does_not_open() {
+        let s = press(home(), Key::Down).0;
+        let (s, fx) = press(s, Key::Enter);
+        assert!(fx.is_empty());
+        assert!(s.status.unwrap().text.contains("y copies"));
     }
 
     #[test]
-    fn b_browses_the_root_and_esc_returns_to_overview() {
-        let (s, fx) = press(loaded(), Key::Char('b'));
-        assert_eq!(fx, vec![Effect::Browse("/data".into())]);
-        let s = browsed(s, dir("/data", &["a", "b"]));
-        assert_eq!((s.view, s.stack.len()), (View::Browse, 1));
-        // At the root, ← leaves Browse too.
-        let (s2, fx) = press(s.clone(), Key::Left);
-        assert!(fx.is_empty());
-        assert_eq!((s2.view, s2.stack.len()), (View::Overview, 0));
-        let s = press(s, Key::Esc).0;
-        assert_eq!(s.view, View::Overview);
-        // No snapshot: b explains instead of browsing.
-        let (s, _) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
-        let (s, fx) = press(s, Key::Char('b'));
-        assert!(fx.is_empty() && s.status.is_some());
+    fn browse_list_selection_clamps_and_scrolls() {
+        let s = browsed(loaded(), listing("/data", 100));
+        let rows = s.browse_rows();
+        let s = keys(s, &[Key::Down; 30]);
+        let l = s.current().unwrap();
+        assert_eq!(l.sel, 30);
+        assert_eq!(l.offset, 30 + 1 - rows);
+        let s = keys(s, &[Key::End]);
+        assert_eq!(s.current().unwrap().sel, 99);
+        let s = keys(s, &[Key::Home, Key::Up]);
+        assert_eq!(s.current().unwrap().sel, 0);
+        let s = keys(s, &[Key::PageDown]);
+        assert_eq!(s.current().unwrap().sel, rows);
+    }
+
+    #[test]
+    fn resize_keeps_selection_visible() {
+        let s = keys(browsed(loaded(), listing("/data", 100)), &[Key::Down; 15]);
+        let (s, _) = update(s, Event::Resize(80, 10));
+        let l = s.current().unwrap();
+        assert!(l.sel >= l.offset && l.sel < l.offset + s.browse_rows());
     }
 
     #[test]
     fn back_restores_the_row_and_scroll_you_left() {
-        let s = browsed(press(loaded(), Key::Char('b')).0, listing("/data", 60));
+        let s = browsed(loaded(), listing("/data", 60));
         let s = keys(s, &[Key::Down; 40]);
         let (sel, offset) = (s.stack[0].sel, s.stack[0].offset);
         let (s, fx) = press(s, Key::Right);
-        assert_eq!(
-            fx,
-            vec![Effect::Browse("/data/proj/node_modules/e40".into())]
-        );
-        let s = browsed(s, listing("/data/proj/node_modules/e40", 3));
+        assert_eq!(fx, vec![Effect::Browse("/data/e40".into())]);
+        let s = browsed(s, listing("/data/e40", 3));
         let s = press(s, Key::Left).0;
         assert_eq!(s.stack.len(), 1);
         assert_eq!((s.stack[0].sel, s.stack[0].offset), (sel, offset));
     }
 
     #[test]
-    fn back_keeps_going_above_where_you_came_in() {
-        // Enter at /data/proj/node_modules from the Developer category's paths.
-        let s = keys(loaded(), &[Key::Enter]);
-        let (s, fx) = press(s, Key::Enter);
-        assert_eq!(fx, vec![Effect::Browse("/data/proj/node_modules".into())]);
-        let s = browsed(s, dir("/data/proj/node_modules", &["x"]));
-        // ← loads the parent and selects node_modules in it.
+    fn back_loads_parents_above_the_stack_and_selects_where_you_were() {
+        let mut s = loaded();
+        s.stack = vec![Level::new(listing("/data/a/b", 2), true)];
         let (s, fx) = press(s, Key::Left);
-        assert_eq!(fx, vec![Effect::Browse("/data/proj".into())]);
-        let s = browsed(s, dir("/data/proj", &["src", "target", "node_modules"]));
+        assert_eq!(fx, vec![Effect::Browse("/data/a".into())]);
+        let s = browsed(s, dir("/data/a", &["x", "b", "y"]));
         assert_eq!(s.stack.len(), 1);
-        assert_eq!(s.stack[0].sel, 3, "row 0 is ../");
-        assert_eq!(
-            s.current().unwrap().selected().unwrap().name,
-            "node_modules"
-        );
-        // Up again to the root, which selects proj.
-        let (s, fx) = press(s, Key::Left);
-        assert_eq!(fx, vec![Effect::Browse("/data".into())]);
-        let s = browsed(s, dir("/data", &["pics", "proj"]));
-        assert_eq!(s.stack[0].sel, 1);
-        // Above the root: back to where Browse was entered from.
-        let (s, fx) = press(s, Key::Left);
-        assert!(fx.is_empty());
-        assert_eq!(s.view, View::Paths);
+        assert_eq!(s.current().unwrap().selected().unwrap().name, "b");
+        assert!(s.current().unwrap().up_row());
     }
 
     #[test]
-    fn back_never_leaves_the_scan_root() {
-        let mut s = State::new("/data", (80, 24));
-        s.view = View::Browse;
-        s.browse_from = View::Overview;
-        let s = browsed(s, dir("/elsewhere/deep", &["x"]));
-        let (s, fx) = press(s, Key::Left);
-        assert!(fx.is_empty(), "{fx:?}");
-        assert_eq!(s.view, View::Overview);
+    fn parent_row_goes_up_and_hides_while_filtering() {
+        let s = press(home(), Key::Enter).0;
+        let s = browsed(s, listing("/data/e0", 3));
+        let l = s.current().unwrap();
+        assert!(l.up_row() && l.sel == 1, "the first entry, under ../");
+        let s = press(s, Key::Up).0;
+        assert!(s.current().unwrap().on_up());
+        let s = press(s, Key::Enter).0;
+        assert_eq!(s.stack.len(), 1);
+        let s = press(s, Key::Enter).0;
+        let s = browsed(s, listing("/data/e0", 3));
+        let s = keys(s, &[Key::Char('/'), Key::Char('e')]);
+        assert!(!s.current().unwrap().up_row());
+    }
+
+    #[test]
+    fn empty_folder_selects_the_parent_row() {
+        let s = browsed(press(home(), Key::Enter).0, listing("/data/e0", 0));
+        assert!(s.current().unwrap().on_up());
     }
 
     #[test]
     fn filter_narrows_keeps_and_clears() {
         let s = browsed(
-            press(loaded(), Key::Char('b')).0,
+            loaded(),
             dir("/data", &["@next", "react", "next", "next-auth", "zod"]),
         );
         let s = press(s, Key::Char('/')).0;
-        assert_eq!(s.input, Some(Input::Filter));
+        assert!(s.filtering);
         // q and ? are text while typing, not commands.
         let (s, fx) = press(s, Key::Char('q'));
         assert!(!s.quit && fx.is_empty() && s.stack[0].filter == "q");
@@ -1545,7 +1176,7 @@ mod tests {
         assert_eq!(s.current().unwrap().selected().unwrap().name, "next");
         // Enter keeps the filter; keys are commands again.
         let s = press(s, Key::Enter).0;
-        assert_eq!((s.input, s.stack[0].filter.as_str()), (None, "Nex"));
+        assert_eq!((s.filtering, s.stack[0].filter.as_str()), (false, "Nex"));
         let (s, fx) = press(s, Key::Right);
         assert_eq!(fx, vec![Effect::Browse("/data/next".into())]);
         let s = browsed(s, dir("/data/next", &["dist"]));
@@ -1553,7 +1184,7 @@ mod tests {
             s.stack[1].filter.is_empty(),
             "a new level starts unfiltered"
         );
-        // Back to the filtered level, then Esc clears its filter before leaving Browse.
+        // Back to the filtered level; Esc clears its filter before anything else.
         let s = press(s, Key::Left).0;
         assert_eq!(s.stack[0].filter, "Nex");
         let s = press(s, Key::Esc).0;
@@ -1561,202 +1192,253 @@ mod tests {
         assert_eq!(s.stack[0].visible().len(), 5);
         // Esc while typing clears too.
         let s = keys(s, &[Key::Char('/'), Key::Char('z'), Key::Esc]);
-        assert!(s.stack[0].filter.is_empty() && s.input.is_none());
+        assert!(s.stack[0].filter.is_empty() && !s.filtering);
     }
 
     #[test]
-    fn g_jumps_to_a_breadcrumb_level() {
-        // Stack: /data, /data/a, /data/a/b, /data/a/b/c.
-        let mut s = browsed(press(loaded(), Key::Char('b')).0, dir("/data", &["a"]));
-        for p in ["/data/a", "/data/a/b", "/data/a/b/c"] {
-            s = press(s, Key::Right).0;
-            let name = &p[p.rfind('/').unwrap() + 1..];
-            let next = match name {
-                "a" => "b",
-                "b" => "c",
-                _ => "d",
-            };
-            s = browsed(s, dir(p, &[next]));
-            let _ = name;
-        }
-        // Compared as paths: crumbs are joined with the platform separator.
-        let got: Vec<PathBuf> = crumbs("/data", "/data/a/b/c")
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        let want: Vec<PathBuf> = ["/data", "/data/a", "/data/a/b", "/data/a/b/c"]
-            .iter()
-            .map(PathBuf::from)
-            .collect();
-        assert_eq!(got, want);
-        let s = press(s, Key::Char('g')).0;
-        assert_eq!(s.input, Some(Input::Jump));
-        // Level 2 is on the stack: restored with no load.
-        let (s, fx) = press(s, Key::Char('2'));
+    fn tilde_goes_back_to_the_root() {
+        let s = press(home(), Key::Enter).0;
+        let s = browsed(s, listing("/data/e0", 4));
+        let s = press(s, Key::Enter).0;
+        let s = browsed(s, listing("/data/e0/e0", 4));
+        let (s, fx) = press(s, Key::Char('~'));
         assert!(fx.is_empty());
-        assert_eq!((s.stack.len(), s.input), (2, None));
-        assert_eq!(s.current().unwrap().listing.path, "/data/a");
-        // A level that does not exist says so.
-        let s = keys(s, &[Key::Char('g'), Key::Char('7')]);
-        assert!(s.status.as_ref().unwrap().text.contains("no level 7"));
-        // ~ goes to the root.
-        let s = press(s, Key::Char('~')).0;
         assert_eq!(s.stack.len(), 1);
-        // Any other key cancels.
-        let s = keys(s, &[Key::Char('g'), Key::Char('x')]);
-        assert!(s.input.is_none());
-    }
-
-    #[test]
-    fn g_loads_ancestors_above_the_stack() {
-        let s = keys(loaded(), &[Key::Enter, Key::Enter]);
-        let s = browsed(s, dir("/data/proj/node_modules", &["x"]));
-        let (s, fx) = press(keys(s, &[Key::Char('g')]), Key::Char('1'));
+        // Not on the stack: loaded, with the way back selected.
+        let mut s = loaded();
+        s.stack = vec![Level::new(listing("/data/a/b", 1), true)];
+        let (s, fx) = press(s, Key::Char('~'));
         assert_eq!(fx, vec![Effect::Browse("/data".into())]);
-        let s = browsed(s, dir("/data", &["pics", "proj"]));
-        assert_eq!(s.stack.len(), 1);
-        assert_eq!(
-            s.stack[0].sel, 1,
-            "the row on the way back down is selected"
-        );
+        let s = browsed(s, dir("/data", &["z", "a"]));
+        assert_eq!(s.current().unwrap().selected().unwrap().name, "a");
     }
 
     #[test]
-    fn parent_row_goes_up_and_hides_while_filtering() {
-        // The root has no ../ row: the cursor starts on the first entry.
-        let s = press(loaded(), Key::Char('b')).0;
+    fn tab_shows_kinds_and_enter_reveals_a_path() {
+        let s = press(home(), Key::Tab).0;
+        assert_eq!(s.view, View::Kinds);
+        assert_eq!(s.kind_path(), Some("/data/proj/node_modules"));
+        let s = keys(s, &[Key::Down, Key::Down, Key::Down]);
+        assert_eq!(s.kind_path(), Some("/data/pics"), "clamps at the last path");
+        let (s, fx) = press(s, Key::Enter);
+        assert_eq!(fx, vec![Effect::Browse("/data".into())]);
         let s = browsed(s, dir("/data", &["proj", "pics"]));
-        assert!(!s.stack[0].up_row());
-        assert_eq!(s.stack[0].sel, 0);
-        // A child has one, and the cursor starts below it.
-        let s = press(s, Key::Enter).0;
-        let s = browsed(s, dir("/data/proj", &["src", "target"]));
-        let l = s.current().unwrap();
-        assert!(l.up_row());
-        assert_eq!((l.sel, l.row_count()), (1, 3));
-        assert_eq!(l.selected().unwrap().name, "src");
-        // ↑ reaches ../, which selects no entry; ↵ on it goes back like ←.
-        let s = press(s, Key::Up).0;
-        assert!(s.current().unwrap().on_up());
-        assert!(s.current().unwrap().selected().is_none());
-        let (s2, fx) = press(s.clone(), Key::Enter);
-        assert!(fx.is_empty());
-        assert_eq!(s2.stack.len(), 1);
-        assert_eq!(s2.current().unwrap().listing.path, "/data");
-        // A filter hides ../ and puts the cursor on the first match.
-        let s = keys(s, &[Key::Char('/'), Key::Char('t')]);
-        let l = s.current().unwrap();
-        assert!(!l.up_row());
-        assert_eq!(l.selected().unwrap().name, "target");
-        // Clearing it brings ../ back, cursor on the first entry again.
-        let s = keys(s, &[Key::Esc]);
-        let l = s.current().unwrap();
-        assert!(l.up_row());
-        assert_eq!(l.selected().unwrap().name, "src");
+        assert_eq!(s.view, View::Browse);
+        assert_eq!(s.current().unwrap().selected().unwrap().name, "pics");
+        // Tab and Esc both go back.
+        let s = press(press(s, Key::Tab).0, Key::Tab).0;
+        assert_eq!(s.view, View::Browse);
+        let s = press(press(s, Key::Tab).0, Key::Esc).0;
+        assert_eq!(s.view, View::Browse);
     }
 
     #[test]
-    fn empty_folder_selects_the_parent_row() {
-        let s = press(loaded(), Key::Char('b')).0;
-        let s = browsed(s, dir("/data", &["proj"]));
-        let s = press(s, Key::Enter).0;
-        let s = browsed(s, dir("/data/proj", &[]));
-        assert!(s.current().unwrap().on_up());
-        let s = press(s, Key::Enter).0;
-        assert_eq!(s.current().unwrap().listing.path, "/data");
+    fn insights_toggle_loads_once_and_return_to_browse() {
+        let mut s = home();
+        s.insights = None;
+        let (s, fx) = press(s, Key::Char('i'));
+        assert_eq!((s.view, fx), (View::Insights, vec![Effect::Insights]));
+        let s = update(s, Event::Insights(Ok(insights()))).0;
+        let s = press(s, Key::Char('i')).0;
+        assert_eq!(s.view, View::Browse);
+        let (s, fx) = press(s, Key::Char('i'));
+        assert!(fx.is_empty() && s.view == View::Insights);
+        let s = press(s, Key::Left).0;
+        assert_eq!(s.view, View::Browse);
     }
 
     #[test]
     fn insights_open_the_path_inside_its_folder() {
-        let mut list = insights();
-        list[1].path = "/data/proj/node_modules".into();
-        let s = press(loaded(), Key::Char('i')).0;
-        let s = update(s, Event::Insights(Ok(list))).0;
-        let s = press(s, Key::Down).0;
+        let s = update(home(), Event::Insights(Ok(insights()))).0;
+        let s = keys(s, &[Key::Char('i'), Key::Down]);
         let (s, fx) = press(s, Key::Enter);
-        assert_eq!(fx, vec![Effect::Browse("/data/proj".into())]);
-        let s = browsed(s, dir("/data/proj", &["target", "node_modules"]));
-        assert_eq!(s.stack[0].sel, 2, "row 0 is ../");
-        // Leaving Browse returns to the insights list.
-        let s = press(s, Key::Esc).0;
-        assert_eq!(s.view, View::Insights);
+        assert_eq!(fx, vec![Effect::Browse("/data".into())]);
+        let s = browsed(s, dir("/data", &["p0", "p1", "p2"]));
+        assert_eq!(s.view, View::Browse);
+        assert_eq!(s.current().unwrap().selected().unwrap().name, "p1");
     }
 
     #[test]
-    fn y_copies_the_selected_path_in_browse_and_paths() {
-        let s = keys(loaded(), &[Key::Enter]);
-        let (_, fx) = press(s.clone(), Key::Char('y'));
+    fn insight_selection_scrolls_by_whole_items() {
+        let mut s = update(home(), Event::Insights(Ok(insights()))).0;
+        s.size = (80, 9); // two items fit
+        let s = keys(s, &[Key::Char('i'), Key::Down, Key::Down]);
+        assert_eq!((s.insight_sel, s.insight_offset), (2, 1));
+    }
+
+    #[test]
+    fn hint_here_follows_the_folder() {
+        let s = update(home(), Event::Insights(Ok(insights()))).0;
+        let (top, n) = s.hint_here().unwrap();
+        assert_eq!((top.path.as_str(), n), ("/data/p0", 3));
+        let s = browsed(press(s, Key::Enter).0, listing("/data/e0", 1));
+        assert!(s.hint_here().is_none());
+    }
+
+    #[test]
+    fn y_copies_paths_and_commands() {
+        let (s, fx) = press(home(), Key::Char('y'));
+        assert_eq!(fx, vec![Effect::CopyText("/data/e0".into())]);
+        let (_, fx) = press(press(s, Key::Tab).0, Key::Char('y'));
         assert_eq!(fx, vec![Effect::CopyText("/data/proj/node_modules".into())]);
-        let s = browsed(
-            press(s, Key::Enter).0,
-            dir("/data/proj/node_modules", &["a", "b"]),
-        );
-        let (s, fx) = press(s, Key::Down);
-        assert!(fx.is_empty());
+        let s = update(home(), Event::Insights(Ok(insights()))).0;
+        let s = keys(s, &[Key::Char('i'), Key::Down]);
         let (s, fx) = press(s, Key::Char('y'));
-        assert_eq!(
-            fx,
-            vec![Effect::CopyText("/data/proj/node_modules/b".into())]
-        );
-        assert!(s.status.unwrap().text.contains("copied path"));
-        // Never a path with control characters.
-        let mut l = dir("/data", &["x"]);
-        l.entries[0].path = "/data/\x1b]52;c;AA\x07".into();
-        let s = browsed(press(loaded(), Key::Char('b')).0, l);
-        let (s, fx) = press(s, Key::Char('y'));
-        assert!(fx.is_empty());
-        assert!(s.status.unwrap().text.contains("not copied"));
+        assert_eq!(fx, vec![Effect::CopyText("rm -rf /data/p1".into())]);
+        assert_eq!(s.insight_sel, 1);
     }
 
     #[test]
-    fn esc_cancels_a_scan_and_late_progress_is_ignored() {
-        let s = press(loaded(), Key::Char('r')).0;
+    fn y_refuses_control_characters() {
+        let mut list = insights();
+        list[0].suggested_command = "rm -rf '/x\x1b[2J'".into();
+        let s = update(home(), Event::Insights(Ok(list))).0;
+        let (s, fx) = press(press(s, Key::Char('i')).0, Key::Char('y'));
+        assert!(fx.is_empty());
+        assert!(s.status.unwrap().text.contains("control characters"));
+        let mut l = listing("/data", 1);
+        l.entries[0].path = "/data/\x07bell".into();
+        let (s, fx) = press(browsed(loaded(), l), Key::Char('y'));
+        assert!(fx.is_empty());
+        assert!(s.status.unwrap().text.contains("control characters"));
+    }
+
+    #[test]
+    fn r_starts_a_scan_once() {
+        let (s, fx) = press(home(), Key::Char('r'));
+        assert_eq!(fx, vec![Effect::Scan]);
+        let (s, fx) = press(s, Key::Char('r'));
+        assert!(fx.is_empty());
+        assert!(s.status.unwrap().text.contains("already running"));
+    }
+
+    #[test]
+    fn browsing_continues_while_a_rescan_runs() {
+        let s = press(home(), Key::Char('r')).0;
+        let (s, fx) = press(s, Key::Enter);
+        assert_eq!(fx, vec![Effect::Browse("/data/e0".into())]);
+        let s = browsed(s, listing("/data/e0", 2));
+        // Esc below the root goes back; it does not cancel.
+        let (s, fx) = press(s, Key::Esc);
+        assert!(fx.is_empty() && s.scanning());
         let (s, fx) = press(s, Key::Esc);
         assert_eq!(fx, vec![Effect::CancelScan]);
-        assert_eq!(s.scan, Scan::Idle);
-        assert!(s.status.as_ref().unwrap().text.contains("unchanged"));
-        assert!(s.overview.is_some(), "the old snapshot stays on screen");
+        let s = update(s, Event::Progress(Progress::default())).0;
+        assert!(!s.scanning(), "late progress after a cancel is ignored");
+    }
+
+    #[test]
+    fn a_finished_scan_reopens_the_same_folder() {
+        let s = browsed(press(home(), Key::Enter).0, listing("/data/e0", 2));
+        let s = press(s, Key::Char('r')).0;
         let p = Progress {
-            files: 1,
+            files: 5,
             ..Progress::default()
         };
-        let (s, _) = update(s, Event::Progress(p));
-        assert_eq!(s.scan, Scan::Idle);
-        // Esc with no scan running does nothing on the overview.
-        let (s2, fx) = press(s.clone(), Key::Esc);
-        assert!(fx.is_empty());
-        assert_eq!(s2.view, View::Overview);
-    }
-
-    #[test]
-    fn overview_load_requests_insights_once() {
-        let (s, fx) = update(
-            State::new("/data", (80, 24)),
-            Event::Overview(Ok(Some(overview()))),
+        let s = update(s, Event::Progress(p)).0;
+        assert!(matches!(&s.scan, Scan::Running(p) if p.files == 5));
+        let s = update(s, Event::ScanDone(Ok(()))).0;
+        assert!(s.stack.is_empty() && s.insights.is_none());
+        let (s, fx) = update(s, Event::Overview(Ok(Some(overview()))));
+        assert_eq!(
+            fx,
+            vec![Effect::Browse("/data/e0".into()), Effect::Insights]
         );
-        assert_eq!(fx, vec![Effect::Insights]);
-        let (s, _) = update(s, Event::Insights(Ok(insights())));
-        let (_, fx) = update(s, Event::Overview(Ok(Some(overview()))));
-        assert!(fx.is_empty(), "cached hints are not fetched again");
-        let (_, fx) = update(State::new("/data", (80, 24)), Event::Overview(Ok(None)));
-        assert!(fx.is_empty(), "no snapshot, no hints");
+        // Gone from the new snapshot: the root instead.
+        let (s, fx) = update(s, Event::Browsed(Err("no such path".into())));
+        assert_eq!(fx, vec![Effect::Browse("/data".into())]);
+        let s = browsed(s, listing("/data", 2));
+        assert_eq!(s.stack.len(), 1);
+        assert!(s.status.is_none());
     }
 
     #[test]
-    fn c_copies_the_top_hint_without_moving_the_insights_cursor() {
-        let s = loaded();
-        let (s, fx) = press(s, Key::Char('c'));
-        assert!(fx.is_empty());
-        assert!(s.status.as_ref().unwrap().text.contains("loading"));
-        let (mut s, _) = update(s, Event::Insights(Ok(insights())));
-        s.insight_sel = 2;
-        let (s, fx) = press(s, Key::Char('c'));
-        assert_eq!(fx, vec![Effect::CopyText("rm -rf /p0".into())]);
-        assert_eq!(s.insight_sel, 2);
-        let (s, _) = update(s, Event::Insights(Ok(vec![])));
-        let (s, fx) = press(s, Key::Char('c'));
-        assert!(fx.is_empty());
-        assert!(s.status.unwrap().text.contains("no cleanup hints"));
+    fn engine_errors_become_status_not_crashes() {
+        let s = update(home(), Event::Browsed(Err("boom".into()))).0;
+        assert!(s.status.as_ref().unwrap().error);
+        let s = update(s, Event::Insights(Err("bad".into()))).0;
+        assert_eq!(s.insights, Some(Vec::new()));
+        let s = update(s, Event::ScanDone(Err("disk".into()))).0;
+        assert!(s.status.unwrap().text.contains("scan failed: disk"));
+        let s = update(State::new("/d", (80, 24)), Event::Overview(Err("x".into()))).0;
+        assert!(s.loaded && s.status.unwrap().error);
+    }
+
+    #[test]
+    fn views_need_a_snapshot() {
+        let (s, _) = update(State::new("/d", (80, 24)), Event::Overview(Ok(None)));
+        for k in [Key::Tab, Key::Char('i')] {
+            let (s, fx) = press(s.clone(), k);
+            assert!(fx.is_empty() && s.view == View::Browse);
+            assert!(s.status.unwrap().text.contains("first scan"));
+        }
+    }
+
+    #[test]
+    fn every_key_in_every_view_is_safe() {
+        let all = [
+            Key::Left,
+            Key::Right,
+            Key::Up,
+            Key::Down,
+            Key::PageUp,
+            Key::PageDown,
+            Key::Home,
+            Key::End,
+            Key::Enter,
+            Key::Backspace,
+            Key::Esc,
+            Key::Tab,
+            Key::Char('h'),
+            Key::Char('j'),
+            Key::Char('k'),
+            Key::Char('l'),
+            Key::Char('i'),
+            Key::Char('y'),
+            Key::Char('r'),
+            Key::Char('?'),
+            Key::Char('z'),
+            Key::Char('/'),
+            Key::Char('~'),
+        ];
+        let views: Vec<State> = {
+            let h = home();
+            let ins = update(
+                press(h.clone(), Key::Char('i')).0,
+                Event::Insights(Ok(insights())),
+            )
+            .0;
+            let empty = browsed(press(h.clone(), Key::Enter).0, listing("/data/e0", 0));
+            let (nosnap, _) = update(State::new("/d", (80, 24)), Event::Overview(Ok(None)));
+            let mut empty_kinds = press(h.clone(), Key::Tab).0;
+            empty_kinds.overview.as_mut().unwrap().cats.clear();
+            vec![
+                press(h.clone(), Key::Char('r')).0,
+                press(h.clone(), Key::Tab).0,
+                press(h.clone(), Key::Char('/')).0,
+                h,
+                ins,
+                empty,
+                nosnap,
+                empty_kinds,
+                State::new("/d", (80, 24)),
+            ]
+        };
+        for v in views {
+            for k in all {
+                let (_, fx) = press(v.clone(), k);
+                for e in fx {
+                    assert!(matches!(
+                        e,
+                        Effect::Browse(_)
+                            | Effect::Scan
+                            | Effect::CancelScan
+                            | Effect::Insights
+                            | Effect::CopyText(_)
+                    ));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1768,14 +1450,15 @@ mod tests {
             ..Progress::default()
         };
         assert_eq!(progress_text(&p), "1,234,567 files, 12 dirs, 2.0 KiB");
+        assert_eq!(fmt_count(999), "999");
+        assert_eq!(fmt_count(1000), "1,000");
     }
 
     #[test]
     fn adjust_offset_cases() {
-        assert_eq!(adjust_offset(0, 0, 5), 0);
-        assert_eq!(adjust_offset(4, 0, 5), 0);
-        assert_eq!(adjust_offset(5, 0, 5), 1);
-        assert_eq!(adjust_offset(2, 7, 5), 2);
-        assert_eq!(adjust_offset(9, 3, 0), 9);
+        assert_eq!(adjust_offset(0, 5, 10), 0);
+        assert_eq!(adjust_offset(12, 0, 10), 3);
+        assert_eq!(adjust_offset(5, 2, 10), 2);
+        assert_eq!(adjust_offset(3, 0, 0), 3);
     }
 }

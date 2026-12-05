@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use crate::categories::{self, Classes};
+use crate::categories::{self, Category, Classes};
 use crate::error::Error;
 use crate::model::{Index, IndexMeta};
 use crate::output::{
@@ -294,6 +294,33 @@ impl Engine {
         Ok(paths
             .iter()
             .map(|p| idx.resolve(p).map(|i| idx.allocated(i)))
+            .collect())
+    }
+
+    /// What each of `paths` holds by category, read from the snapshot that answers `root`:
+    /// `(category, allocated bytes)` pairs, largest first, summing to the path's allocated
+    /// bytes. Empty for a path that snapshot does not hold. Each path costs one walk of its
+    /// subtree that skips single-category folders, so the children of one folder together cost
+    /// about one walk of that folder. Library only (the TUI's row bars); no query kind and no
+    /// output change.
+    pub fn mix_within(
+        &self,
+        root: &str,
+        paths: &[String],
+    ) -> Result<Vec<Vec<(Category, u64)>>, Error> {
+        let (idx, _, _) = self.open(root)?;
+        let classes = self.classes(&idx);
+        Ok(paths
+            .iter()
+            .map(|p| match idx.resolve(p) {
+                Some(i) => categories::categories(&idx, &classes, i, usize::MAX)
+                    .0
+                    .into_iter()
+                    .filter(|r| r.allocated_bytes > 0)
+                    .map(|r| (r.category, r.allocated_bytes))
+                    .collect(),
+                None => Vec::new(),
+            })
             .collect())
     }
 
@@ -1060,6 +1087,28 @@ mod tests {
             e.sizes_within(&format!("{sep}elsewhere"), &paths),
             Err(Error::NoSnapshot { .. })
         ));
+    }
+
+    #[test]
+    fn mix_within_sums_to_each_paths_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = engine(dir.path());
+        let r = root();
+        scan_at(&e, &r).unwrap();
+        let sep = std::path::MAIN_SEPARATOR;
+        let paths = vec![
+            format!("{r}{sep}sub"),
+            format!("{r}{sep}b.txt"),
+            format!("{r}{sep}missing"),
+        ];
+        let mix = e.mix_within(&r, &paths).unwrap();
+        let sizes = e.sizes_within(&r, &paths).unwrap();
+        for i in 0..2 {
+            assert!(!mix[i].is_empty());
+            let sum: u64 = mix[i].iter().map(|(_, b)| b).sum();
+            assert_eq!(Some(sum), sizes[i]);
+        }
+        assert!(mix[2].is_empty());
     }
 
     fn scan_at(e: &Engine, path: &str) -> Result<ScanOut, Error> {
